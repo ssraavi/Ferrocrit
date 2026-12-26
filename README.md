@@ -66,14 +66,14 @@ API on SQLite.
 
 | | Siderite | Hematite |
 |---|---|---|
-| `POST /echo` (JSON) | 99,619 req/s | 262,473 req/s |
-| `GET /todos/1` (SQLite, by key) | 50,251 req/s | 83,403 req/s |
-| `GET /todos` (SQLite, 20 rows) | 37,735 req/s | 38,589 req/s |
-| `POST /todos` (SQLite) | 23,586 req/s | 26,731 req/s |
-| `POST /todos` (SQLite, every commit flushed) | 13,499 req/s | 7,915 req/s |
+| `POST /echo` (JSON) | 95,301 req/s | 228,075 req/s |
+| `GET /todos/1` (SQLite, by key) | 49,173 req/s | 76,157 req/s |
+| `GET /todos` (SQLite, 20 rows) | 36,705 req/s | 37,118 req/s |
+| `POST /todos` (SQLite) | 24,407 req/s | 36,343 req/s |
+| `POST /todos` (SQLite, every commit flushed) | 13,144 req/s | 33,624 req/s |
 
-One server core. Hematite is slower only when every commit must reach the
-disk. [All results, method and caveats](docs/BENCHMARKS.md)
+One server core and 32 connections.
+[All results, method and caveats](docs/BENCHMARKS.md)
 
 ## Development
 
@@ -82,6 +82,9 @@ blood check
 blood test
 blood lint
 ```
+
+[Tear models](tests/models/README.md) test a running server with generated
+requests.
 
 Lines are at most 79 characters, except SQL, JSON, HTML and other text that
 cannot be split. See also [Architecture](docs/ARCHITECTURE.md).

@@ -6,12 +6,13 @@ priv const MAX_STATEMENTS: u64 = 64
 
 /// A connection and the statements prepared on it.
 ///
-/// `texts[i]` is the SQL of `statements[i]`. A statement is taken out while
-/// it runs and put back when it succeeds.
+/// `texts[i]` is the SQL of `statements[i]`, which holds one statement, or
+/// none after a failure. Statements and connections are large, so they run
+/// where they are stored instead of being moved out and back.
 priv linear struct Connection {
     priv db: bsqlite.Database,
     priv texts: Vec<str>,
-    priv statements: Vec<Option<bsqlite.Statement>>,
+    priv statements: Vec<Vec<bsqlite.Statement>>,
     /// The slot to reuse next once all are taken.
     priv oldest: u64,
 }
@@ -21,7 +22,7 @@ priv fn new_connection(move db: bsqlite.Database) -> Connection {
     Connection {
         db: move db,
         texts: [],
-        statements: Vec.new_linear<Option<bsqlite.Statement>>(),
+        statements: Vec.new_linear<Vec<bsqlite.Statement>>(),
         oldest: 0,
     }
 }
@@ -47,16 +48,19 @@ priv fn release_orphan(move statement: bsqlite.Statement) {
     }
 }
 
+/// Releases the statement a slot holds, if any.
+priv fn discard_all(
+    move held: Vec<bsqlite.Statement>,
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs } {
+    for statement in move held { discard(move statement, mut db) }
+}
+
 /// Closes a connection and its statements.
 priv fn close_connection(move connection: Connection)
     needs { std.sys.Fs } {
     let Connection { db, statements, .. } = move connection
-    for slot in move statements {
-        match move slot {
-            .Some(statement) => discard(move statement, mut db),
-            .None => {}
-        }
-    }
+    for held in move statements { discard_all(move held, mut db) }
     bsqlite.Database.close(move db)
 }
 
@@ -68,31 +72,26 @@ priv fn slot_of(mut connection: Connection, text: str) -> u64
     }
     if connection.texts.len() < MAX_STATEMENTS {
         connection.texts.push(text.clone())
-        connection.statements.push_linear(.None)
+        connection.statements.push_linear(
+            Vec.new_linear<bsqlite.Statement>(),
+        )
         return connection.texts.len() - 1
     }
     let slot = connection.oldest
     connection.oldest = (slot + 1) % MAX_STATEMENTS
     connection.texts[slot] = text.clone()
-    match move std.mem.replace(mut connection.statements[slot], .None) {
-        .Some(evicted) => discard(move evicted, mut connection.db),
-        .None => {}
-    }
+    empty_slot(mut connection, slot)
     slot
 }
 
-/// Puts a statement back into its slot, which [[run]] left empty.
-priv fn keep(
-    mut connection: Connection,
-    slot: u64,
-    move statement: bsqlite.Statement,
-) needs { std.sys.Fs } {
-    let ready: Option<bsqlite.Statement> = .Some(move statement)
-    let old = std.mem.replace(mut connection.statements[slot], move ready)
-    match move old {
-        .Some(extra) => discard(move extra, mut connection.db),
-        .None => {}
-    }
+/// Releases the statement in a slot.
+priv fn empty_slot(mut connection: Connection, slot: u64)
+    needs { std.sys.Fs } {
+    let held = std.mem.replace(
+        mut connection.statements[slot],
+        Vec.new_linear<bsqlite.Statement>(),
+    )
+    discard_all(move held, mut connection.db)
 }
 
 /// Runs one statement to its end.
@@ -110,23 +109,26 @@ priv fn run(mut connection: Connection, text: str, params: [sql.Val])
     // `CURRENT_TIMESTAMP` and `'now'` read the time set here.
     connection.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
     let slot = slot_of(mut connection, text)
-    let taken = std.mem.replace(mut connection.statements[slot], .None)
-    let statement = match move taken {
-        .Some(ready) => move ready,
-        .None => connection.db.prepare(text) catch {
+    if connection.statements[slot].is_empty() {
+        let ready = connection.db.prepare(text) catch {
             problem => fail error_of(connection.db, problem),
-        },
-    }
-    match (try drain(mut statement, mut connection.db, params)) {
-        .Ok(cells) => {
-            keep(mut connection, slot, move statement)
-            cells
         }
-        .Err(problem) => {
-            discard(move statement, mut connection.db)
-            fail problem
-        }
+        connection.statements[slot].push_linear(move ready)
     }
+    let cells = try drain(
+        mut connection.statements[slot][0],
+        mut connection.db,
+        params,
+    )
+    if cells is .Err(_) { empty_slot(mut connection, slot) }
+    cells?
+}
+
+/// Runs one statement and counts the rows it changed.
+priv fn run_counted(mut connection: Connection, text: str, params: [sql.Val])
+    -> Written needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let cells = run(mut connection, text, params)?
+    Written { cells, changes: connection.db.changes() }
 }
 
 /// Binds the parameters, copies every row and resets the statement.

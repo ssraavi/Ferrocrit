@@ -8,6 +8,7 @@ namespace hematite.core
 /// A route under construction; finish it by calling [[Api.add]].
 pub struct Route {
     priv verb: http.Method,
+    priv blocks: bool,
     priv operation: hematite.openapi.Operation,
     priv registry: hematite.validation.SchemaRegistry,
 }
@@ -16,11 +17,17 @@ pub struct Route {
 pub struct Api {
     priv document: hematite.openapi.Document,
     priv verbs: Vec<http.Method>,
+    /// Whether each route runs on a blocking thread.
+    priv blocks: Vec<bool>,
 }
 
 /// Creates an API without routes.
 priv fn new_api(move info: hematite.openapi.Info) -> Api {
-    Api { document: hematite.openapi.Document.new(move info), verbs: [] }
+    Api {
+        document: hematite.openapi.Document.new(move info),
+        verbs: [],
+        blocks: [],
+    }
 }
 
 /// Starts a route.
@@ -45,6 +52,7 @@ pub fn Api.route(
     )
     Route {
         verb,
+        blocks: false,
         operation: hematite.openapi.Operation {
             method: std.text.lower(http.method_name(verb)),
             path: template.clone(),
@@ -58,10 +66,20 @@ pub fn Api.route(
 ///
 /// A handler receives the number of its route: 0 for the first one added.
 pub fn Api.add(mut api: Api, move route: Route) {
-    let Route { verb, operation, registry } = move route
+    let Route { verb, blocks, operation, registry } = move route
     api.document.registry = registry
     api.document.add(move operation)
     api.verbs.push(verb)
+    api.blocks.push(blocks)
+}
+
+/// Runs the handler on a blocking thread instead of the event loop.
+///
+/// Use it for handlers that wait for a disk or another service. Other
+/// requests are answered meanwhile. A quick handler is slower this way.
+pub fn Route.blocking(move route: Route) -> Route {
+    route.blocks = true
+    route
 }
 
 /// Sets the one-line description.

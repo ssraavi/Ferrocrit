@@ -1,0 +1,262 @@
+/// Lets writes that wait for each other share one commit.
+///
+/// A commit that reaches the disk takes far longer than its statement. The
+/// first writer leads: it runs the statements that queued up meanwhile in
+/// one transaction, so they share one flush. Then it hands over to the next
+/// waiting writer, so nobody leads for longer than one group.
+namespace hematite.sqlite
+
+/// The rows a statement returned and the number of rows it changed.
+priv struct Written {
+    priv cells: hematite.orm.Cells,
+    priv changes: i64,
+}
+
+/// What a queued writer hears back.
+priv enum Reply {
+    /// Its statement was run by the leader.
+    Done(Result<Written, sql.Error>),
+    /// It leads now, and runs its own statement.
+    Lead,
+}
+
+/// A statement waiting for the leader.
+priv struct Job {
+    priv text: str,
+    priv params: Vec<sql.Val>,
+    priv reply: std.sync.Sink<Reply>,
+}
+
+/// The waiting statements.
+priv struct Queue {
+    /// Whether a writer leads. Others have to queue.
+    priv led: bool,
+    priv jobs: Vec<Job>,
+}
+
+/// How a transaction shared by several statements ended.
+priv enum GroupEnd {
+    Committed(Vec<Written>),
+    /// Nothing was stored, so every statement can run again on its own.
+    Undone,
+    /// The commit failed, and it is not known whether it was stored.
+    Unknown(sql.Error),
+}
+
+/// Creates a queue that nobody leads.
+priv fn new_queue() -> std.sync.Mutex<Queue> {
+    std.sync.Mutex.new(Queue { led: false, jobs: Vec.new_linear<Job>() })
+}
+
+/// Tells whether a statement may share a transaction with others.
+///
+/// Pragmas, `VACUUM` and transaction control behave differently inside one.
+priv fn can_share(text: str) -> bool {
+    for verb in ["INSERT ", "UPDATE ", "DELETE ", "REPLACE "] {
+        let size = verb.len()
+        if text.len() >= size && text[0..size].eq_ignore_ascii_case(verb) {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs a statement on the writer, in a shared commit when others wait.
+priv fn write(store: Store, text: str, params: [sql.Val]) -> Written
+    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    if !can_share(text) { return write_alone(store, text, params)? }
+    match move join_queue(store, text, params) {
+        .None => lead(store, text, params)?,
+        .Some(inbox) => {
+            let reply = try std.sync.Channel.recv(inbox)
+            std.sync.Channel.release(move inbox)
+            match move reply {
+                .Ok(.Done(result)) => result?,
+                .Ok(.Lead) => lead(store, text, params)?,
+                .Err(_) => fail sql.Error.Connection,
+            }
+        }
+    }
+}
+
+/// Queues a statement, or makes the caller the leader when there is none.
+///
+/// Returns:
+///     Where the reply arrives; `.None` for the leader.
+priv fn join_queue(store: Store, text: str, params: [sql.Val])
+    -> Option<std.sync.Channel<Reply>> {
+    store.queue.with { mut queue =>
+        if !queue.led {
+            queue.led = true
+            return .None
+        }
+        let inbox = std.sync.Channel.new<Reply>(1)
+        queue.jobs.push_linear(Job {
+            text: text.clone(),
+            params: params.to_vec(),
+            reply: std.sync.Channel.sink(inbox),
+        })
+        .Some(move inbox)
+    }
+}
+
+/// Runs the caller's statement with every waiting one, then hands over.
+priv fn lead(store: Store, text: str, params: [sql.Val]) -> Written
+    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let jobs = store.queue.with { mut queue =>
+        std.mem.replace(mut queue.jobs, Vec.new_linear<Job>())
+    }
+    let result = store.writer.with { mut slot =>
+        run_all(store, mut slot, text, params, move jobs)
+    }
+    hand_over(store)
+    result?
+}
+
+/// Makes the writer that waited longest the leader, if any waits.
+priv fn hand_over(store: Store) {
+    loop {
+        match move next_leader(store) {
+            .None => return,
+            .Some(job) => if answer(move job, .Lead) { return },
+        }
+    }
+}
+
+/// Takes the writer that waited longest, or ends the leadership.
+priv fn next_leader(store: Store) -> Option<Job> {
+    store.queue.with { mut queue =>
+        queue.led = !queue.jobs.is_empty()
+        (try queue.jobs.remove(0)).ok()
+    }
+}
+
+/// Sends a queued writer its reply.
+///
+/// Returns:
+///     Whether it still waited.
+priv fn answer(move job: Job, move reply: Reply) -> bool {
+    let Job { reply: outbox, .. } = move job
+    let sent = std.sync.Sink.send(outbox, move reply)
+    std.sync.Sink.release(move outbox)
+    sent is .Ok(_)
+}
+
+/// Runs the leader's statement and the queued ones while holding the writer.
+///
+/// Returns:
+///     The leader's result. The others get theirs as replies.
+priv fn run_all(
+    store: Store,
+    mut slot: Vec<Connection>,
+    text: str,
+    params: [sql.Val],
+    move jobs: Vec<Job>,
+) -> Result<Written, sql.Error> needs { std.sys.Clock, std.sys.Fs } {
+    let end = if jobs.is_empty() {
+        GroupEnd.Undone
+    } else {
+        match move (try commit_group(store, mut slot, text, params, jobs)) {
+            .Ok(end) => move end,
+            // Opening the connection failed, so nothing ran.
+            .Err(_) => GroupEnd.Undone,
+        }
+    }
+    match move end {
+        .Undone => {
+            let first = try write_in(store, mut slot, text, params)
+            for job in move jobs {
+                let result = try write_in(
+                    store,
+                    mut slot,
+                    job.text,
+                    job.params,
+                )
+                let _ = answer(move job, .Done(move result))
+            }
+            first
+        }
+        .Unknown(problem) => {
+            for job in move jobs {
+                let _ = answer(move job, .Done(.Err(problem)))
+            }
+            .Err(problem)
+        }
+        .Committed(results) => {
+            // The results are in the order the statements ran.
+            results.reverse()
+            let first = next_result(mut results)
+            for job in move jobs {
+                let _ = answer(move job, .Done(next_result(mut results)))
+            }
+            first
+        }
+    }
+}
+
+/// Takes the last of the reversed results.
+priv fn next_result(mut results: Vec<Written>) -> Result<Written, sql.Error> {
+    match move (try results.pop()) {
+        .Ok(written) => .Ok(move written),
+        .Err(_) => .Err(sql.Error.Internal),
+    }
+}
+
+/// Runs every statement in one transaction.
+priv fn commit_group(
+    store: Store,
+    mut slot: Vec<Connection>,
+    text: str,
+    params: [sql.Val],
+    jobs: [Job],
+) -> GroupEnd needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    ensure_writer(store, mut slot)?
+    // A script left it open; it is not this group's to end.
+    if slot[0].db.is_in_transaction() { return .Undone }
+    let ran = try run_group(mut slot[0], text, params, jobs)
+    let end = match move ran {
+        .Ok(results) => match (try run(mut slot[0], "COMMIT", [])) {
+            .Ok(_) => .Committed(move results),
+            .Err(problem) => undo(mut slot[0], .Some(problem)),
+        },
+        .Err(_) => undo(mut slot[0], .None),
+    }
+    if slot[0].db.is_poisoned() || slot[0].db.is_in_transaction() {
+        empty_connection(mut slot)
+    }
+    end
+}
+
+/// Opens a transaction and runs the statements in it, in order.
+priv fn run_group(
+    mut connection: Connection,
+    text: str,
+    params: [sql.Val],
+    jobs: [Job],
+) -> Vec<Written> needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let _ = run(mut connection, "BEGIN IMMEDIATE", [])?
+    let results: Vec<Written> = [run_counted(mut connection, text, params)?]
+    for i in 0..jobs.len() {
+        results.push(
+            run_counted(mut connection, jobs[i].text, jobs[i].params)?,
+        )
+    }
+    results
+}
+
+/// Rolls a failed group back.
+///
+/// Args:
+///     connection: Where the group ran.
+///     commit_error: Why the commit failed; `.None` when a statement did,
+///         in which case nothing can have been stored.
+priv fn undo(
+    mut connection: Connection,
+    commit_error: Option<sql.Error>,
+) -> GroupEnd needs { std.sys.Clock, std.sys.Fs } {
+    let rolled_back = try run(mut connection, "ROLLBACK", [])
+    match commit_error {
+        .Some(problem) if rolled_back is .Err(_) => .Unknown(problem),
+        _ => .Undone,
+    }
+}

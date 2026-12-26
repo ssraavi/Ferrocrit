@@ -53,6 +53,7 @@ pub layer Todos: hematite.core.App needs { hematite.orm.Backend } {
             .fallible()
         api.add(move one)
         let create = api.route(.Post, "/todos", "create_todo")
+            .blocking()
             .body<NewTodo>()
             .returns_json<Todo>(201)
             .fallible()

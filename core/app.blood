@@ -69,7 +69,12 @@ pub layer Adapter: http.App needs { App }
         let api = collect()
         for i in 0..api.verbs.len() {
             let template = api.document.operations[i].path
-            b.add(api.verbs[i], template, i.to_u32())?
+            let plan: http.BodyPlan = if api.blocks[i] {
+                .Worker {}
+            } else {
+                .Buffer {}
+            }
+            b.add_with_plan(api.verbs[i], template, i.to_u32(), plan)?
         }
         b.add(.Get, OPENAPI_PATH, docs.routes)?
         b.add(.Get, SWAGGER_PATH, docs.routes + 1)?

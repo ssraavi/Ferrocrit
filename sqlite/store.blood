@@ -20,19 +20,24 @@ pub struct OpenOptions {
     pub max_readers: u64 = 16,
     /// How long to wait for a lock held by another process.
     pub busy_ms: i64 = 5000,
+    /// Page cache of each connection, in KiB. The default is SQLite's.
+    pub cache_kib: u64 = 2000,
 }
 
 /// The connections of one database.
 ///
-/// The writer is `.None` after its connection broke, until it is reopened.
+/// The writer's slot is empty after its connection broke, until it is
+/// reopened.
 priv struct Store {
     /// Empty for a database in memory.
     priv path: str,
     priv options: OpenOptions,
-    priv writer: std.sync.Mutex<Option<Connection>>,
+    priv writer: std.sync.Mutex<Vec<Connection>>,
+    /// Writes waiting to share a commit.
+    priv queue: std.sync.Mutex<Queue>,
     /// Idle readers; the one used last is reused first, as its cache is
-    /// the warmest.
-    priv readers: std.sync.Mutex<Vec<Connection>>,
+    /// the warmest. Each is in a list of its own, which is cheap to move.
+    priv readers: std.sync.Mutex<Vec<Vec<Connection>>>,
     priv reader_count: std.sync.Atomic<u64>,
 }
 
@@ -43,32 +48,47 @@ priv fn open_store(path: str, options: OpenOptions) -> Store
     Store {
         path: path.clone(),
         options,
-        writer: std.sync.Mutex.new(Option<Connection>.Some(move writer)),
-        readers: std.sync.Mutex.new(Vec.new_linear<Connection>()),
+        writer: std.sync.Mutex.new(in_slot(move writer)),
+        queue: new_queue(),
+        readers: std.sync.Mutex.new(Vec.new_linear<Vec<Connection>>()),
         reader_count: std.sync.Atomic.new(0u64),
     }
 }
 
+/// Puts a connection into a slot.
+priv fn in_slot(move connection: Connection) -> Vec<Connection> {
+    let slot = Vec.new_linear<Connection>()
+    slot.push_linear(move connection)
+    slot
+}
+
+/// Closes the connection in a slot, if any.
+priv fn close_slot(move slot: Vec<Connection>) needs { std.sys.Fs } {
+    for connection in move slot { close_connection(move connection) }
+}
+
 /// Closes every connection.
 priv fn close_store(move store: Store) needs { std.sys.Fs } {
-    let Store { writer, readers, .. } = move store
+    let Store { writer, readers, queue, .. } = move store
+    let Queue { jobs, .. } = move std.sync.Mutex.into_inner(move queue)
+    for job in move jobs {
+        let _ = answer(move job, .Done(.Err(sql.Error.Connection)))
+    }
     for reader in move std.sync.Mutex.into_inner(move readers) {
-        close_connection(move reader)
+        close_slot(move reader)
     }
     // The writer closes last, so that it can check point the log.
-    match move std.sync.Mutex.into_inner(move writer) {
-        .Some(connection) => close_connection(move connection),
-        .None => {}
-    }
+    close_slot(move std.sync.Mutex.into_inner(move writer))
 }
 
 /// Applies settings to a new connection; closes it when one fails.
 priv fn configure(
     move db: bsqlite.Database,
     options: OpenOptions,
-    pragmas: [str],
+    move pragmas: Vec<str>,
 ) -> Connection needs { std.sys.Fs } fails { sql.Error } {
     db.set_busy_timeout(std.time.millis(options.busy_ms))
+    pragmas.push("PRAGMA cache_size = -${options.cache_kib}")
     for pragma in pragmas {
         let outcome = try db.exec(pragma)
         if outcome is .Err(problem) {
@@ -103,43 +123,26 @@ priv fn open_writer(path: str, options: OpenOptions) -> Connection
     ])?
 }
 
-/// Takes the writer out of its slot, reopening it when it broke.
+/// Reopens the writer when it broke.
 ///
 /// The data of a database in memory is gone with its connection, so that
 /// one is not reopened.
-priv fn take_writer(store: Store, mut slot: Option<Connection>) -> Connection
+priv fn ensure_writer(store: Store, mut slot: Vec<Connection>)
     needs { std.sys.Fs } fails { sql.Error } {
-    match move std.mem.replace(mut slot, .None) {
-        .Some(connection) => move connection,
-        .None => {
-            if store.path.is_empty() { fail sql.Error.Connection }
-            open_writer(store.path, store.options)?
-        }
-    }
+    if !slot.is_empty() { return }
+    if store.path.is_empty() { fail sql.Error.Connection }
+    slot.push_linear(open_writer(store.path, store.options)?)
 }
 
-/// Puts the writer back into its slot, or closes it when it broke.
-priv fn return_writer(
-    mut slot: Option<Connection>,
-    move connection: Connection,
-) needs { std.sys.Fs } {
-    if connection.db.is_poisoned() {
-        close_connection(move connection)
-        return
-    }
-    let ready: Option<Connection> = .Some(move connection)
-    match move std.mem.replace(mut slot, move ready) {
-        .Some(extra) => close_connection(move extra),
-        .None => {}
-    }
+/// Closes the connection in a slot, leaving the slot empty.
+priv fn empty_connection(mut slot: Vec<Connection>) needs { std.sys.Fs } {
+    close_slot(
+        move std.mem.replace(mut slot, Vec.new_linear<Connection>()),
+    )
 }
 
-/// Runs a statement on the writer, one at a time.
-///
-/// Returns:
-///     The rows it returned and the number of rows it changed.
-priv fn write(store: Store, text: str, params: [sql.Val])
-    -> (hematite.orm.Cells, i64)
+/// Runs a statement on the writer, committing it on its own.
+priv fn write_alone(store: Store, text: str, params: [sql.Val]) -> Written
     needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let result = store.writer.with { mut slot =>
         try write_in(store, mut slot, text, params)
@@ -150,16 +153,14 @@ priv fn write(store: Store, text: str, params: [sql.Val])
 /// Runs a statement while holding the writer.
 priv fn write_in(
     store: Store,
-    mut slot: Option<Connection>,
+    mut slot: Vec<Connection>,
     text: str,
     params: [sql.Val],
-) -> (hematite.orm.Cells, i64)
-    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
-    let connection = take_writer(store, mut slot)?
-    let result = try run(mut connection, text, params)
-    let changes = connection.db.changes()
-    return_writer(mut slot, move connection)
-    (result?, changes)
+) -> Written needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    ensure_writer(store, mut slot)?
+    let result = try run_counted(mut slot[0], text, params)
+    if slot[0].db.is_poisoned() { empty_connection(mut slot) }
+    result?
 }
 
 /// Runs a query on an idle reader, or on the writer when there is none.
@@ -167,19 +168,19 @@ priv fn read(store: Store, text: str, params: [sql.Val])
     -> hematite.orm.Cells
     needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     match move take_reader(store) {
-        .Some(connection) => {
-            let result = try run(mut connection, text, params)
-            if connection.db.is_poisoned() {
-                close_connection(move connection)
+        .Some(slot) => {
+            let result = try run(mut slot[0], text, params)
+            if slot[0].db.is_poisoned() {
+                close_slot(move slot)
                 let _ = store.reader_count.fetch_sub(1, .AcqRel)
             } else {
                 store.readers.with { mut idle =>
-                    idle.push_linear(move connection)
+                    idle.push_linear(move slot)
                 }
             }
             result?
         }
-        .None => write(store, text, params)?.0,
+        .None => write_alone(store, text, params)?.cells,
     }
 }
 
@@ -187,21 +188,21 @@ priv fn read(store: Store, text: str, params: [sql.Val])
 ///
 /// Opening fails while a new database has nothing on disk yet. The writer
 /// answers those reads.
-priv fn take_reader(store: Store) -> Option<Connection>
+priv fn take_reader(store: Store) -> Option<Vec<Connection>>
     needs { std.sys.Fs } {
     if store.path.is_empty() { return .None }
     let idle = store.readers.with { mut readers =>
         (try readers.pop_linear()).ok()
     }
     match move idle {
-        .Some(connection) => return .Some(move connection),
+        .Some(slot) => return .Some(move slot),
         .None => {}
     }
     let opened = store.reader_count.fetch_add(1, .AcqRel)
     if opened < store.options.max_readers {
         let reader = try open_reader(store.path, store.options)
         match move reader {
-            .Ok(connection) => return .Some(move connection),
+            .Ok(connection) => return .Some(in_slot(move connection)),
             .Err(_) => {}
         }
     }
@@ -228,14 +229,14 @@ priv fn run_script(store: Store, text: str)
 }
 
 /// Runs several statements while holding the writer.
-priv fn script_in(store: Store, mut slot: Option<Connection>, text: str)
+priv fn script_in(store: Store, mut slot: Vec<Connection>, text: str)
     needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
-    let connection = take_writer(store, mut slot)?
-    connection.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
-    let failure: Option<sql.Error> = match (try connection.db.exec(text)) {
+    ensure_writer(store, mut slot)?
+    slot[0].db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let failure: Option<sql.Error> = match (try slot[0].db.exec(text)) {
         .Ok(_) => .None,
-        .Err(problem) => .Some(error_of(connection.db, problem)),
+        .Err(problem) => .Some(error_of(slot[0].db, problem)),
     }
-    return_writer(mut slot, move connection)
+    if slot[0].db.is_poisoned() { empty_connection(mut slot) }
     if failure is .Some(problem) { fail problem }
 }

@@ -15,12 +15,12 @@ pub layer Open(path: str, options: OpenOptions): hematite.orm.Backend
         -> hematite.orm.Cells fails { sql.Error } {
         match access {
             .Read => read(store, text, params)?,
-            .Write => write(store, text, params)?.0,
+            .Write => write(store, text, params)?.cells,
         }
     }
 
     fn execute(text: str, params: [sql.Val]) -> i64 fails { sql.Error } {
-        write(store, text, params)?.1
+        write(store, text, params)?.changes
     }
 
     fn script(text: str) fails { sql.Error } { run_script(store, text)? }
@@ -36,11 +36,11 @@ pub layer Memory: hematite.orm.Backend needs { std.sys.Clock }
 
     fn fetch(access: hematite.orm.Access, text: str, params: [sql.Val])
         -> hematite.orm.Cells fails { sql.Error } {
-        provide { std.sys.Fs.Empty } { write(store, text, params)?.0 }
+        provide { std.sys.Fs.Empty } { write(store, text, params)?.cells }
     }
 
     fn execute(text: str, params: [sql.Val]) -> i64 fails { sql.Error } {
-        provide { std.sys.Fs.Empty } { write(store, text, params)?.1 }
+        provide { std.sys.Fs.Empty } { write(store, text, params)?.changes }
     }
 
     fn script(text: str) fails { sql.Error } {

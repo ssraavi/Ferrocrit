@@ -76,9 +76,8 @@ only a Hematite surface.
   request before the application sees it.
 - **Malformed JSON and path parameters** return the same status, location and
   code, but the message wording comes from a different parser.
-- **HTTP/1.0 keep-alive does not work.** `pkg/http` keeps the connection open
-  but strips the header that tells the client so, and the client waits. This
-  affects `ab -k`, for example. HTTP/1.1 and plain HTTP/1.0 work.
+- **HTTP/1.0 connections close after each response,** even when the client
+  asks to keep them open.
 - **SQLite is Blood's `bsqlite`,** not the C library. Read its
   [limits](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/bsqlite/README.md)
   before trusting it with data.

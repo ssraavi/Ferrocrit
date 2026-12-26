@@ -135,6 +135,34 @@ test "workers share one database" {
     }
 }
 
+/// Stores titles 0 to 99 and counts the ones that were new.
+priv fn add_unique() -> u64 needs { hematite.orm.Backend } {
+    let stored = 0
+    for i in 0..100 {
+        if (try add("title-$i")) is .Ok(_) { stored += 1 }
+    }
+    stored
+}
+
+test "a failed write does not undo the ones that shared its commit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("hematite")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        provide { Open(folder.join("g.db")?, synchronous: .Full) } {
+            setup()?
+            // Every title is stored by one task and refused in the others.
+            let stored = scope {
+                let a = fork { add_unique() }
+                let b = fork { add_unique() }
+                let c = fork { add_unique() }
+                add_unique() + a.join_ok() + b.join_ok() + c.join_ok()
+            }
+            assert stored == 100
+            assert hematite.orm.objects<Note>().count()? == 100
+        }
+    }
+}
+
 /// Stores 200 notes, reading each one back.
 priv fn add_many(prefix: str) needs { hematite.orm.Backend }
     fails { hematite.orm.Error } {

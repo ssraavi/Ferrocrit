@@ -1,0 +1,199 @@
+/// Connects the application to the event loop and its blocking threads.
+///
+/// `http.WorkerPool` does the same for services marked `shareable`. That
+/// would rule out `sql.Db`, so this pool runs `http.App` in forked tasks.
+namespace hematite.core
+
+/// Most requests waiting for or running on one worker's blocking threads.
+/// Further ones are answered with 503.
+priv const MAX_BLOCKED: u64 = 1024
+
+/// Marks a response after which the connection has to close. It is replaced
+/// before the response is sent.
+priv const CLOSE_MARK: str = "Hematite-Close"
+
+/// A request handed to a blocking thread.
+priv linear struct Work {
+    priv job: http.OffloadJob<http.Outcome>,
+    priv request: http.Request,
+}
+
+/// The requests of blocking routes on their way to a thread and back.
+priv struct BlockingPool {
+    priv inbox: std.sync.Channel<Work>,
+    /// The finished responses; `.None` while no event loop uses the pool.
+    priv outbox: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>>,
+}
+
+/// Creates a pool; fork [[run_thread]] to serve it.
+priv fn new_pool() -> BlockingPool {
+    BlockingPool {
+        inbox: std.sync.Channel.unbounded<Work>(),
+        outbox: std.sync.Mutex.new(
+            Option<http.OffloadQueue<http.Outcome>>.None,
+        ),
+    }
+}
+
+/// Releases a pool whose threads have ended.
+priv fn close_pool(move pool: BlockingPool) {
+    let BlockingPool { inbox, outbox } = move pool
+    for work in move std.sync.Channel.into_vec(move inbox) {
+        cancel(move work)
+    }
+    release_outbox(move std.sync.Mutex.into_inner(move outbox))
+}
+
+/// Gives up a request that no thread took.
+priv fn cancel(move work: Work) {
+    let Work { job, .. } = move work
+    job.cancel()
+}
+
+/// Releases a response queue, if there is one.
+priv fn release_outbox(move queue: Option<http.OffloadQueue<http.Outcome>>) {
+    match move queue {
+        .Some(open) => open.release(),
+        .None => {}
+    }
+}
+
+/// Answers requests of blocking routes until the pool closes.
+priv fn run_thread(pool: BlockingPool) needs { http.App } {
+    while (try pool.inbox.recv()).ok() is .Some(work) {
+        let Work { job, request } = move work
+        let response = respond(mut request)
+        // It fails once the event loop has stopped; nobody waits then.
+        let _ = job.complete(.Reply(move response))
+    }
+}
+
+/// Runs the application, and closes connections that cannot stay open.
+///
+/// `pkg/http` keeps an HTTP/1.0 connection open when the client asks for it,
+/// but never confirms that, so the client waits for it to close.
+priv fn respond(mut req: http.Request) -> http.Response needs { http.App } {
+    let head = req.head()
+    let response = http.App.handle(mut req)
+    if head.minor == 0 && head.keep_alive {
+        response.with_header(CLOSE_MARK, "1")
+    } else {
+        response
+    }
+}
+
+/// The application, as the event loop calls it.
+priv layer Site: http.Exchange needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(
+        _meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        .Reply(respond(mut req))
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if head.headers.get(CLOSE_MARK) is .Some(_) {
+            head.headers.remove(CLOSE_MARK)
+            head.headers.set("Connection", "close") ?? ()
+        }
+    }
+}
+
+/// Passes requests of blocking routes to the threads of `pool`.
+priv layer BlockingLane(pool: BlockingPool): http.WorkerLane {
+    fn is_active() -> bool { true }
+
+    fn is_closed() -> bool { pool.inbox.is_closed() }
+
+    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+
+    fn claim_reactor(_reactor: u64, move wake: http.OffloadWake) -> bool {
+        let queue = http.OffloadQueue.with_wake<http.Outcome>(
+            http.OffloadOptions { max_in_flight: MAX_BLOCKED },
+            move wake,
+        )
+        let ready: Option<http.OffloadQueue<http.Outcome>> = .Some(move queue)
+        release_outbox(move pool.outbox.with { mut slot =>
+            std.mem.replace(mut slot, move ready)
+        })
+        true
+    }
+
+    fn release_reactor(_reactor: u64) {
+        release_outbox(move pool.outbox.with { mut slot =>
+            std.mem.replace(mut slot, .None)
+        })
+    }
+
+    fn try_submit(
+        _reactor: u64,
+        conn: http.ConnId,
+        _meta: http.RequestMeta,
+        move req: http.Request,
+        move _body: http.CompletedBody,
+    ) -> Result<(), (http.Overloaded, http.Request)> {
+        match move reserve(pool, conn) {
+            .Err(refusal) => .Err((refusal, move req)),
+            .Ok(job) => send_work(pool, Work { job: move job, request: req }),
+        }
+    }
+
+    fn drain_into(
+        _reactor: u64,
+        mut out: Vec<http.OffloadResult<http.Outcome>>,
+    ) -> u64 {
+        pool.outbox.with { mut slot =>
+            match slot {
+                .Some(queue) => queue.drain_into(mut out),
+                .None => 0,
+            }
+        }
+    }
+
+    fn in_flight() -> u64 {
+        pool.outbox.with { mut slot =>
+            match slot {
+                .Some(queue) => queue.in_flight(),
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// The refusal of a pool that is shutting down.
+priv fn closed_pool() -> http.Overloaded {
+    http.Overloaded {
+        in_flight: 0,
+        max_in_flight: MAX_BLOCKED,
+        retry_after_secs: .None,
+    }
+}
+
+/// Reserves a place for the response of one request.
+priv fn reserve(pool: BlockingPool, conn: http.ConnId)
+    -> Result<http.OffloadJob<http.Outcome>, http.Overloaded> {
+    pool.outbox.with { mut slot =>
+        match slot {
+            .Some(queue) => try queue.try_submit(conn),
+            .None => .Err(closed_pool()),
+        }
+    }
+}
+
+/// Queues a request for the next free thread.
+priv fn send_work(pool: BlockingPool, move work: Work)
+    -> Result<(), (http.Overloaded, http.Request)> {
+    match move pool.inbox.send(move work) {
+        .Ok(_) => .Ok(()),
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            let Work { job, request } = move item
+            job.cancel()
+            .Err((closed_pool(), move request))
+        }
+    }
+}

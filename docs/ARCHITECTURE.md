@@ -62,13 +62,19 @@ statement cache is reused.
 Statements run on a `Backend` service with two implementations:
 
 - `hematite.sqlite.Open` keeps one writer and opens readers when needed. The
-  reader used last is reused first. Writes take turns on the writer.
+  reader used last is reused first. Writes that wait for each other share one
+  commit. If one of them fails, the group is rolled back and each runs again on
+  its own, so a failure affects only its own statement.
 - `hematite.orm.OverSql` runs on any `sql.Db` layer.
 
 ## Serving
 
 `serve` starts one worker per core. Each has its own listener on the same port
 (`SO_REUSEPORT`) and its own event loop, and the kernel spreads connections.
+
+Next to each event loop, 16 threads run the handlers of routes marked
+`blocking()`. The loop queues such a request and answers others meanwhile. It
+still answers one connection's requests in order.
 
 The signal watcher opens before the workers start. Threads inherit blocked
 signals, and a signal that reaches a thread without that block would end the

@@ -58,9 +58,19 @@ provide { std.sys.Host, std.tasks.PoolTasks, Todos, hematite.core.Adapter } {
 ```
 
 The server listens on `127.0.0.1` unless you set `addr: http.ANY_ADDR`. It
-starts one worker per core unless you set `workers`. Handlers are synchronous:
-a slow one delays the other connections of its worker. Bodies are limited to
+starts one worker per core unless you set `workers`. Bodies are limited to
 2 MiB.
+
+A handler runs on its worker's event loop, so a slow one delays the worker's
+other connections. Mark a route that waits for a disk or another service:
+
+```blood
+let create = api.route(.Post, "/todos", "create_todo").blocking()
+```
+
+Its handler then runs on one of `blocking_threads` threads, 16 per worker by
+default. Writes that wait for each other this way share a commit. When 1,024
+requests are waiting or running, further ones are answered with 503.
 
 ## Testing
 
