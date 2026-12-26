@@ -1,0 +1,207 @@
+/// Notes API that reaches most of Hematite, for the Tear models.
+namespace tests.notes
+
+/// A stored note.
+@derive(hematite.orm.Model, hematite.validation.Validate, std.Json)
+@hematite.orm.Model(table: "notes", ordering: "-id")
+struct Note {
+    @hematite.orm.Model(primary_key: true, auto: true)
+    id: i64 = 0,
+    @hematite.orm.Model(unique: true)
+    title: str,
+    score: Option<f64>,
+    votes: i64,
+    done: bool,
+}
+
+/// Request body for creating a note.
+@derive(hematite.validation.Validate)
+struct NewNote {
+    @hematite.validation.Validate(min_length: 1, max_length: 12)
+    title: str,
+    score: Option<f64>,
+}
+
+/// Every kind of value that can be sent and read back.
+@derive(hematite.validation.Validate, std.Json)
+struct Sample {
+    text: str,
+    signed: i64,
+    unsigned: u64,
+    real: f64,
+    maybe: Option<bool>,
+    list: Vec<i64>,
+}
+
+/// Query of the search route.
+@derive(hematite.validation.Validate)
+struct Search {
+    lookup: Option<str>,
+    needle: Option<str>,
+    limit: Option<u64>,
+    offset: Option<u64>,
+}
+
+/// Route numbers, in the order `Notes.routes` adds them.
+priv const CREATE: u32 = 0
+priv const LIST: u32 = 1
+priv const COUNT: u32 = 2
+priv const FIRST: u32 = 3
+priv const GET: u32 = 4
+priv const VOTE: u32 = 5
+priv const REMOVE: u32 = 6
+
+/// The application.
+pub layer Notes: hematite.core.App needs { hematite.orm.Backend } {
+    fn info() -> hematite.openapi.Info {
+        hematite.openapi.Info { title: "Notes", version: "1.0.0" }
+    }
+
+    fn routes(mut api: hematite.core.Api) {
+        let create = api.route(.Post, "/notes", "create").blocking()
+        api.add(move create)
+        let list = api.route(.Get, "/notes", "list")
+        api.add(move list)
+        let count = api.route(.Get, "/count", "count").blocking()
+        api.add(move count)
+        let first = api.route(.Get, "/first", "first")
+        api.add(move first)
+        let one = api.route(.Get, "/notes/{id}", "get")
+        api.add(move one)
+        let vote = api.route(.Post, "/notes/{id}/vote", "vote").blocking()
+        api.add(move vote)
+        let remove = api.route(.Delete, "/notes/{id}", "remove").blocking()
+        api.add(move remove)
+        let sample = api.route(.Post, "/sample", "sample")
+        api.add(move sample)
+        let blocked = api.route(.Post, "/blocked", "blocked").blocking()
+        api.add(move blocked)
+    }
+
+    fn handle(mut req: http.Request, route: u32) -> http.Response
+        fails { hematite.core.ApiError } {
+        match route {
+            CREATE => create(hematite.core.json_body<NewNote>(req)?)?
+            LIST => list(hematite.core.query<Search>(req)?)?
+            COUNT => count(hematite.core.query<Search>(req)?)?
+            FIRST => first(hematite.core.query<Search>(req)?)?
+            GET => get(hematite.core.path<i64>(req, 0)?)?
+            VOTE => vote(hematite.core.path<i64>(req, 0)?)?
+            REMOVE => remove(hematite.core.path<i64>(req, 0)?)?
+            _ => {
+                let sample = hematite.core.json_body<Sample>(req)?
+                hematite.core.json(200, sample)
+            }
+        }
+    }
+}
+
+/// Turns an ORM result into a handler result.
+priv fn loaded<T>(move result: Result<T, hematite.orm.Error>) -> T
+    fails { hematite.core.ApiError } {
+    match move result {
+        .Ok(value) => value,
+        .Err(problem) => fail hematite.core.ApiError.from_orm(problem),
+    }
+}
+
+/// Stores a note without votes.
+priv fn create(body: NewNote) -> http.Response
+    needs { hematite.orm.Backend } fails { hematite.core.ApiError } {
+    let draft = Note {
+        title: body.title.clone(),
+        score: body.score,
+        votes: 0,
+        done: false,
+    }
+    let stored = loaded(try hematite.orm.objects<Note>().create(draft))?
+    hematite.core.json(201, stored)
+}
+
+/// Builds the queryset a search describes.
+priv fn matching(search: Search) -> hematite.orm.QuerySet<Note> {
+    let notes = hematite.orm.objects<Note>()
+    if search.needle is .Some(needle) {
+        let title = hematite.orm.col("title")
+        let condition = match search.lookup ?? "contains" {
+            "icontains" => title.icontains(needle),
+            "starts" => title.starts_with(needle),
+            "ends" => title.ends_with(needle),
+            _ => title.contains(needle),
+        }
+        notes = notes.filter(condition)
+    }
+    if search.limit is .Some(limit) { notes = notes.limit(limit) }
+    if search.offset is .Some(offset) { notes = notes.offset(offset) }
+    notes
+}
+
+/// Lists matching notes, newest first.
+priv fn list(search: Search) -> http.Response needs { hematite.orm.Backend }
+    fails { hematite.core.ApiError } {
+    hematite.core.json(200, loaded(try matching(search).all())?)
+}
+
+/// Counts matching notes.
+priv fn count(search: Search) -> http.Response needs { hematite.orm.Backend }
+    fails { hematite.core.ApiError } {
+    hematite.core.json(200, loaded(try matching(search).count())?)
+}
+
+/// Fetches the first matching note, or `null`.
+priv fn first(search: Search) -> http.Response needs { hematite.orm.Backend }
+    fails { hematite.core.ApiError } {
+    hematite.core.json(200, loaded(try matching(search).first())?)
+}
+
+/// Selects one note by its key.
+priv fn by_id(id: i64) -> hematite.orm.QuerySet<Note> {
+    hematite.orm.objects<Note>().filter(hematite.orm.col("id").eq(id))
+}
+
+/// Fetches one note.
+priv fn get(id: i64) -> http.Response needs { hematite.orm.Backend }
+    fails { hematite.core.ApiError } {
+    let same = hematite.orm.col("id").eq(id)
+    let note = loaded(try hematite.orm.objects<Note>().get(same))?
+    hematite.core.json(200, note)
+}
+
+/// Adds one vote and tells how many notes that changed.
+priv fn vote(id: i64) -> http.Response needs { hematite.orm.Backend }
+    fails { hematite.core.ApiError } {
+    let votes = hematite.orm.col("votes")
+    let more = votes.binary(.Add, hematite.orm.val(1i64))
+    let change = hematite.orm.assign_expr("votes", more)
+    hematite.core.json(200, loaded(try by_id(id).update([change]))?)
+}
+
+/// Removes one note and tells how many that were.
+priv fn remove(id: i64) -> http.Response needs { hematite.orm.Backend }
+    fails { hematite.core.ApiError } {
+    hematite.core.json(200, loaded(try by_id(id).delete())?)
+}
+
+/// Serves `PATH` on `127.0.0.1:PORT`, flushing every commit.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            let port = std.num.parse_u16(args[0])?
+            let options = hematite.sqlite.OpenOptions { synchronous: .Full }
+            provide { hematite.sqlite.Open(args[1], options) } {
+                let table = hematite.orm.create_table<Note>(.Sqlite)
+                hematite.orm.Backend.script(table)?
+                provide { Notes, hematite.core.Adapter } {
+                    hematite.core.serve(hematite.core.ServeConfig { port })?
+                }
+            }
+            0
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("Cannot serve; check PORT and PATH")
+                1
+            }
+        }
+    }
+}

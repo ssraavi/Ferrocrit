@@ -1,6 +1,6 @@
 /// Hematite workspace: each member mirrors one Siderite crate or application.
 Workspace {
-    members: ["validation", "openapi", "orm", "sqlite", "core", "examples/*", "bench/*"]
+    members: ["validation", "openapi", "orm", "sqlite", "core", "examples/*", "bench/*", "tests/notes"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

@@ -33,3 +33,10 @@ jobs:
           blood build examples.hello_world.main -o build/hello
           blood build bench.todo.main -o build/todo
           blood build bench.micro.main -o build/micro
+          blood build tests.notes.main -o build/notes
+      - uses: oven-sh/setup-bun@v2
+      - name: Run the Tear models
+        working-directory: tests/models
+        run: |
+          npm ci
+          npm run test:tear -- --runs 100

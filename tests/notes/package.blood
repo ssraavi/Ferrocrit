@@ -1,0 +1,22 @@
+/// Application driven by the Tear models in `tests/models`.
+Package {
+    name: "tests.notes"
+    version: "0.1.0"
+    entry: "tests.notes.main"
+    deps: [
+        Dep {
+            name: "hematite.core"
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "hematite.openapi", caps: [] }
+        Dep { name: "hematite.orm", caps: [.Clock] }
+        Dep { name: "hematite.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "hematite.validation", caps: [] }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}
