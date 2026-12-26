@@ -1,0 +1,199 @@
+/// Building blocks that `@derive(hematite.validation.Validate)` calls.
+///
+/// They are public so that hand-written models can use them too.
+namespace hematite.validation
+
+/// Checks that `input` is an object and installs the model's settings.
+///
+/// Args:
+///     input: The value to read as a model.
+///     ctx: The validation run.
+///     config: The model's settings.
+///
+/// Returns:
+///     The settings to restore with [[leave_model]].
+pub fn enter_model(
+    input: std.json.Value,
+    mut ctx: Context,
+    config: ModelConfig,
+) -> ModelConfig fails { Invalid } {
+    if !input.is_object() {
+        ctx.error(
+            "model_type",
+            "expected an object, got ${json_type(input)}",
+        )
+        fail Invalid {}
+    }
+    ctx.swap_config(config)
+}
+
+/// Reports unknown keys and restores the enclosing model's settings.
+///
+/// Args:
+///     input: The object that was read.
+///     ctx: The validation run.
+///     known: Every key and alias the model accepts.
+///     previous: The settings returned by [[enter_model]].
+pub fn leave_model(
+    input: std.json.Value,
+    mut ctx: Context,
+    known: Vec<str>,
+    previous: ModelConfig,
+) {
+    if ctx.config().extra_forbid && input is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if known.contains(keys.get(i)) { continue }
+            ctx.enter(.Key(keys.get(i).clone()))
+            ctx.error("extra_forbidden", "extra inputs are not permitted")
+            ctx.leave()
+        }
+    }
+    let _ = ctx.swap_config(previous)
+}
+
+/// Reads one field of a model object.
+///
+/// Args:
+///     input: The model's object.
+///     ctx: Receives errors, located at the key the client sent.
+///     spec: The field's key and constraints.
+///
+/// Returns:
+///     The value, or `.None` when it is missing or was rejected.
+pub fn read_field<T: Validate>(
+    input: std.json.Value,
+    mut ctx: Context,
+    spec: FieldSpec,
+) -> Option<T> from {} {
+    let by_key = input.get_view(spec.key)
+    let by_alias = if spec.alias.is_empty() {
+        Option<view std.json.Value>.None
+    } else {
+        input.get_view(spec.alias)
+    }
+    if by_key is .Some(_) && by_alias is .Some(_) {
+        ctx.enter(.Key(spec.alias.clone()))
+        ctx.error(
+            "duplicate_field",
+            "`${spec.key}` and `${spec.alias}` both set this field",
+        )
+        ctx.leave()
+    }
+    if by_key is .Some(value) {
+        return read_at<T>(value, mut ctx, spec, spec.key)
+    }
+    if by_alias is .Some(value) {
+        return read_at<T>(value, mut ctx, spec, spec.alias)
+    }
+    if spec.required {
+        ctx.enter(.Key(spec.input_name()))
+        ctx.error("missing", "field required")
+        ctx.leave()
+        return .None
+    }
+    // A missing `Option` field reads as `null`.
+    (try Validate.read<T>(std.json.Value.Null, mut ctx)).ok()
+}
+
+/// Reads a field that has a declared default.
+///
+/// Args:
+///     input: The model's object.
+///     ctx: Receives errors, located at the key the client sent.
+///     spec: The field's key and constraints.
+///
+/// Returns:
+///     The value, or `.None` when the default stays or it was rejected.
+pub fn read_present<T: Validate>(
+    input: std.json.Value,
+    mut ctx: Context,
+    spec: FieldSpec,
+) -> Option<T> from {} {
+    let sent = input.get_view(spec.key) is .Some(_)
+        || (!spec.alias.is_empty()
+            && input.get_view(spec.alias) is .Some(_))
+    if !sent { return .None }
+    read_field<T>(input, mut ctx, spec)
+}
+
+/// Overwrites a default with the value read by [[read_present]], if any.
+pub fn replace_default<T>(mut slot: T, move value: Option<T>) {
+    match move value {
+        .Some(sent) => slot = sent,
+        .None => {}
+    }
+}
+
+/// Reads and checks a present field at `sent_as`.
+priv fn read_at<T: Validate>(
+    value: std.json.Value,
+    mut ctx: Context,
+    spec: FieldSpec,
+    sent_as: str,
+) -> Option<T> from {} {
+    ctx.enter(.Key(sent_as.clone()))
+    let result = (try Validate.read<T>(value, mut ctx)).ok()
+    if result is .Some(_) && spec.flags != 0 {
+        check_field(value, spec, mut ctx)
+    }
+    ctx.leave()
+    result
+}
+
+/// Checks constraints against the value as the model sees it.
+///
+/// Constraints apply after coercion, so transformed text and numbers sent
+/// as text are converted first.
+priv fn check_field(
+    value: std.json.Value,
+    spec: FieldSpec,
+    mut ctx: Context,
+) {
+    let .Str { value: text } = value else {
+        check_constraints(value, spec, mut ctx)
+        return
+    }
+    let bounds = HAS_GT | HAS_GE | HAS_LT | HAS_LE | HAS_MULTIPLE_OF
+    if spec.flags & bounds != 0 {
+        let number = std.json.Number { text: text.trim() }
+        check_constraints(.Number { value: number }, spec, mut ctx)
+        return
+    }
+    let config = ctx.config()
+    if config.str_strip_whitespace || config.str_to_lower
+        || config.str_to_upper {
+        let shaped = transform_text(text, config)
+        check_constraints(.Str { value: shaped }, spec, mut ctx)
+    } else {
+        check_constraints(value, spec, mut ctx)
+    }
+}
+
+/// Unwraps a field read by [[read_field]].
+///
+/// Args:
+///     value: The field, `.None` when it was rejected.
+///
+/// Returns:
+///     The value; fails when the error is already recorded.
+pub fn take<T>(move value: Option<T>) -> T fails { Invalid } {
+    match move value {
+        .Some(found) => found,
+        .None => fail Invalid {},
+    }
+}
+
+/// Reads and validates a whole input.
+///
+/// Args:
+///     input: The parsed JSON value.
+///     ctx: A context from [[Context.for_json]] or [[Context.for_text]].
+///
+/// Returns:
+///     The value; fails when `ctx` holds at least one error.
+pub fn parse_value<T: Validate>(input: std.json.Value, mut ctx: Context) -> T
+    from {} fails { Invalid } {
+    let value = Validate.read<T>(input, mut ctx)?
+    if !ctx.is_valid() { fail Invalid {} }
+    value
+}

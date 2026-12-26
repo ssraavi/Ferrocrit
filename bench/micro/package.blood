@@ -1,0 +1,22 @@
+/// In-process benchmarks with the workloads of `siderite-bench`.
+Package {
+    name: "bench.micro"
+    version: "0.1.0"
+    entry: "bench.micro.main"
+    deps: [
+        Dep {
+            name: "hematite.core"
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "hematite.openapi", caps: [] }
+        Dep { name: "hematite.orm", caps: [.Clock] }
+        Dep { name: "hematite.validation", caps: [] }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

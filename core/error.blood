@@ -1,0 +1,152 @@
+/// API errors, rendered as RFC 7807 problem documents.
+namespace hematite.core
+
+/// Media type of problem documents.
+pub const PROBLEM_JSON: str = "application/problem+json"
+
+/// An HTTP error that a handler fails with.
+@derive(Eq, Show)
+pub struct ApiError {
+    /// HTTP status code.
+    pub status: u16,
+    /// Human-readable explanation.
+    pub detail: str,
+    /// Problem type URI.
+    pub type_uri: str = "about:blank",
+    /// JSON text of the `errors` member; empty to leave it out.
+    pub errors: str = "",
+    /// Stable machine-readable code; empty to leave it out.
+    pub code: str = "",
+}
+
+/// Creates an error with any status.
+///
+/// Args:
+///     status: HTTP status code.
+///     detail: Explanation shown to the client.
+///
+/// Returns:
+///     The error.
+pub fn ApiError.new(status: u16, detail: str) -> ApiError {
+    ApiError { status, detail: detail.clone() }
+}
+
+/// 404 Not Found.
+pub fn ApiError.not_found(detail: str) -> ApiError {
+    ApiError.new(404, detail)
+}
+
+/// 400 Bad Request.
+pub fn ApiError.bad_request(detail: str) -> ApiError {
+    ApiError.new(400, detail)
+}
+
+/// 422 Unprocessable Entity.
+///
+/// Args:
+///     errors: JSON text of the `errors` member.
+///
+/// Returns:
+///     The error.
+pub fn ApiError.unprocessable(move errors: str) -> ApiError {
+    ApiError {
+        status: 422,
+        detail: "The request could not be processed; see `errors` for details.",
+        errors,
+    }
+}
+
+/// 500 Internal Server Error, without the reason.
+pub fn ApiError.internal() -> ApiError {
+    ApiError.new(500, "An internal error occurred.")
+}
+
+/// Builds a 422 with one located error.
+///
+/// Args:
+///     location: First and only location segment, such as `"body"`.
+///     code: Stable machine-readable code.
+///     message: Human-readable explanation.
+///
+/// Returns:
+///     The error.
+pub fn ApiError.invalid(location: str, code: str, message: str) -> ApiError {
+    let error = hematite.validation.FieldError.new(code, message)
+    error.location.push(.Key(location.clone()))
+    ApiError.unprocessable(hematite.validation.errors_json([error]))
+}
+
+/// Maps an ORM failure to a response the client may see.
+///
+/// Database messages can name tables and columns, so they are not included.
+///
+/// Args:
+///     error: The failure.
+///
+/// Returns:
+///     404 for a missing row, 409 for a constraint, otherwise 500.
+pub fn ApiError.from_orm(error: hematite.orm.Error) -> ApiError {
+    match error {
+        .DoesNotExist => ApiError.not_found("Resource not found."),
+        .Database(.UniqueViolation)
+        | .Database(.ForeignKeyViolation)
+        | .Database(.Constraint) => ApiError.new(
+            409,
+            "The request conflicts with existing data (a uniqueness, reference or check constraint failed).",
+        ),
+        _ => ApiError.internal(),
+    }
+}
+
+/// Returns the standard title of a status code.
+priv fn title_of(status: u16) -> str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Unknown",
+    }
+}
+
+/// Renders the error as a problem document.
+///
+/// Args:
+///     error: The error.
+///
+/// Returns:
+///     The response.
+pub fn ApiError.to_response(error: ApiError) -> http.Response {
+    let out = "{\"type\":"
+    out.push(std.json.encode(error.type_uri))
+    out.push(",\"title\":\"${title_of(error.status)}\"")
+    out.push(",\"status\":${error.status}")
+    if !error.detail.is_empty() {
+        out.push(",\"detail\":")
+        out.push(std.json.encode(error.detail))
+    }
+    if !error.errors.is_empty() {
+        out.push(",\"errors\":")
+        out.push(error.errors)
+    }
+    if !error.code.is_empty() {
+        out.push(",\"code\":")
+        out.push(std.json.encode(error.code))
+    }
+    out.push("}")
+    http.Response {
+        status: error.status,
+        content_type: PROBLEM_JSON,
+        headers: "",
+        body: .Text(out),
+    }
+}

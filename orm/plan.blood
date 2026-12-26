@@ -1,0 +1,65 @@
+/// A `SELECT`, described independently of the database that runs it.
+namespace hematite.orm
+
+/// The parts of a query on one table.
+@derive(Eq, Show)
+pub struct Plan {
+    pub table: str,
+    /// Selected columns; all of them when empty.
+    pub columns: Vec<str> = [],
+    /// Conditions that must all hold.
+    pub filters: Vec<Expr> = [],
+    pub ordering: Vec<Order> = [],
+    pub limit: Option<u64> = .None,
+    pub offset: u64 = 0,
+    pub distinct: bool = false,
+}
+
+/// Selects every row of `table`.
+pub fn Plan.from_table(table: str) -> Plan { Plan { table: table.clone() } }
+
+/// Keeps rows matching `predicate`, in addition to earlier filters.
+pub fn Plan.filter(move plan: Plan, move predicate: Expr) -> Plan {
+    plan.filters.push(move predicate)
+    plan
+}
+
+/// Adds an ordering term after the existing ones.
+pub fn Plan.order_by(move plan: Plan, move term: Order) -> Plan {
+    plan.ordering.push(move term)
+    plan
+}
+
+/// Returns at most `count` rows.
+pub fn Plan.limit(move plan: Plan, count: u64) -> Plan {
+    plan.limit = .Some(count)
+    plan
+}
+
+/// Skips the first `count` rows.
+pub fn Plan.offset(move plan: Plan, count: u64) -> Plan {
+    plan.offset = count
+    plan
+}
+
+/// Returns whether the plan selects by filters alone.
+///
+/// `UPDATE` and `DELETE` cannot carry the other clauses.
+pub fn Plan.is_flat(plan: Plan) -> bool {
+    plan.limit is .None && plan.offset == 0 && !plan.distinct
+}
+
+/// Returns whether a filter pins the column `key` to one value.
+///
+/// Args:
+///     plan: The query; its filters must all hold.
+///     key: Primary-key column.
+///
+/// Returns:
+///     Whether at most one row can match.
+pub fn Plan.selects_key(plan: Plan, key: str) -> bool {
+    for predicate in plan.filters {
+        if predicate.is_equality_on(key) { return true }
+    }
+    false
+}

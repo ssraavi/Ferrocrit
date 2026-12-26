@@ -1,0 +1,76 @@
+/// Structured validation errors with Pydantic-style location paths.
+namespace hematite.validation
+
+/// One segment of a field location path.
+///
+/// A key is written as a JSON string and an index as a JSON number.
+@derive(Eq, Show)
+pub enum LocationItem {
+    Key(str),
+    Index(u64),
+}
+
+/// A single field-level validation failure.
+@derive(Eq, Show)
+pub struct FieldError {
+    /// Path from the validated root to the failing value.
+    pub location: Vec<LocationItem>,
+    /// Stable machine-readable error code.
+    pub code: str,
+    /// Human-readable explanation.
+    pub message: str,
+}
+
+/// The input was rejected; the reasons are recorded in the [[Context]].
+@derive(Copy, Eq, Show)
+pub struct Invalid {}
+
+/// Creates a field error with an empty location path.
+///
+/// Args:
+///     code: Stable machine-readable error code.
+///     message: Human-readable explanation.
+///
+/// Returns:
+///     The error, not yet attached to a location.
+pub fn FieldError.new(code: str, message: str) -> FieldError {
+    FieldError { location: [], code: code.clone(), message: message.clone() }
+}
+
+/// Appends `error` as a JSON object to `out`.
+///
+/// Args:
+///     error: The error to write.
+///     out: Buffer that receives the JSON text.
+pub fn FieldError.write_json(error: FieldError, mut out: str) {
+    out.push("{\"location\":[")
+    for i in 0..error.location.len() {
+        if i > 0 { out.push(",") }
+        match error.location[i] {
+            .Key(key) => out.push(std.json.encode(key)),
+            .Index(index) => out.push_u64(index),
+        }
+    }
+    out.push("],\"code\":")
+    out.push(std.json.encode(error.code))
+    out.push(",\"message\":")
+    out.push(std.json.encode(error.message))
+    out.push("}")
+}
+
+/// Encodes errors as the JSON array used by problem documents.
+///
+/// Args:
+///     errors: The collected errors.
+///
+/// Returns:
+///     A JSON array, one object per error.
+pub fn errors_json(errors: [FieldError]) -> str {
+    let out = "["
+    for i in 0..errors.len() {
+        if i > 0 { out.push(",") }
+        errors[i].write_json(mut out)
+    }
+    out.push("]")
+    out
+}

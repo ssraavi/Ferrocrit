@@ -1,0 +1,8 @@
+/build/
+.blood/
+.DS_Store
+__pycache__/
+*.db
+*.db-shm
+*.db-wal
+.ruff_cache/

@@ -1,0 +1,158 @@
+/// Tests ported from `siderite-validation`'s reference model.
+namespace hematite.validation
+
+/// The model used by Siderite's own `Signup` tests.
+@derive(hematite.validation.Validate, Eq, Show)
+@hematite.validation.Validate(extra_forbid: true, str_strip_whitespace: true)
+struct Signup {
+    @hematite.validation.Validate(alias: "login", min_length: 2)
+    userName: str,
+    @hematite.validation.Validate(ge: 18)
+    age: Option<u8>,
+    tags: Vec<str>,
+}
+
+/// Reads `T` from JSON text and lists the errors as `path:code`.
+priv fn check_codes<T: Validate>(text: str) -> str {
+    let ctx = Context.for_json("body")
+    let input = std.json.Value.parse(text) ?? return "bad json"
+    let _ = try parse_value<T>(input, mut ctx)
+    let out = ""
+    for error in ctx.errors() {
+        if !out.is_empty() { out.push(" ") }
+        for i in 0..error.location.len() {
+            if i > 0 { out.push(".") }
+            match error.location[i] {
+                .Key(key) => out.push(key),
+                .Index(index) => out.push_u64(index),
+            }
+        }
+        out.push(":")
+        out.push(error.code)
+    }
+    out
+}
+
+test "valid input with alias and coercion" {
+    let ctx = Context.for_json("")
+    let text = r#"{"login": "  bob ", "age": "30", "tags": []}"#
+    let signup = parse_value<Signup>(std.json.Value.parse(text)?, mut ctx)?
+    assert signup == Signup { userName: "bob", age: .Some(30), tags: [] }
+}
+
+test "every error is reported with input locations" {
+    assert check_codes<Signup>(r#"{"login": "b", "age": 10, "extra": 1}"#)
+        == "body.login:too_short body.age:greater_than_equal body.tags:missing body.extra:extra_forbidden"
+}
+
+/// A nested model with defaults and text transforms.
+@derive(hematite.validation.Validate, Eq, Show)
+@hematite.validation.Validate(str_to_lower: true)
+struct Account {
+    @hematite.validation.Validate(email: true)
+    email: str,
+    @hematite.validation.Validate(gt: 0, lt: 10, multiple_of: 3)
+    level: i64 = 3,
+    owner: Option<Signup>,
+}
+
+/// A model that refuses coercion.
+@derive(hematite.validation.Validate, Copy, Eq, Show)
+@hematite.validation.Validate(strict: true)
+struct Strict { count: i64, on: bool }
+
+/// Reads one value of type `T` and returns its first error message.
+priv fn message_of<T: Validate>(text: str) -> str {
+    let ctx = Context.for_json("")
+    let input = std.json.Value.parse(text) ?? return "bad json"
+    let _ = try parse_value<T>(input, mut ctx)
+    if ctx.is_valid() { "ok" } else { ctx.errors()[0].message.clone() }
+}
+
+test "a key and its alias together are a duplicate" {
+    let both = r#"{"userName": "ab", "login": "cd", "tags": []}"#
+    assert check_codes<Signup>(both) == "body.login:duplicate_field"
+}
+
+test "input that is not an object" {
+    assert check_codes<Signup>("[1]") == "body:model_type"
+    assert message_of<Signup>("[1]") == "expected an object, got array"
+}
+
+test "list items report their index" {
+    let text = r#"{"userName": "ab", "tags": ["x", 1, null]}"#
+    assert check_codes<Signup>(text)
+        == "body.tags.1:string_type body.tags.2:string_type"
+}
+
+test "defaults apply unless the input has the field" {
+    let ctx = Context.for_json("")
+    let first = std.json.Value.parse(r#"{"email": "A@B.CO"}"#)?
+    let account = parse_value<Account>(first, mut ctx)?
+    assert account.level == 3
+    assert account.email == "a@b.co"
+    assert account.owner is .None
+    let second = std.json.Value.parse(r#"{"email": "a@b.co", "level": 6}"#)?
+    assert parse_value<Account>(second, mut ctx)?.level == 6
+}
+
+test "nested models keep their own settings and location" {
+    let text = r#"{"email": "nope", "level": 10, "owner": {"userName": " AB ", "tags": [], "x": 1}}"#
+    assert check_codes<Account>(text)
+        == "body.email:invalid_email body.level:less_than body.level:multiple_of body.owner.x:extra_forbidden"
+}
+
+test "strict models refuse coercion" {
+    assert check_codes<Strict>(r#"{"count": "1", "on": 1}"#)
+        == "body.count:int_type body.on:bool_type"
+    assert check_codes<Strict>(r#"{"count": 3.0, "on": true}"#)
+        == "body.count:int_from_float"
+}
+
+test "integers accept text and whole floats within range" {
+    assert check_codes<i64>("3.0") == ""
+    assert check_codes<i64>("\" +42 \"") == ""
+    assert check_codes<i64>("1.5") == "body:int_from_float"
+    assert check_codes<i64>("\"x\"") == "body:int_parsing"
+    assert check_codes<i64>("9223372036854775807") == ""
+    assert check_codes<i64>("-9223372036854775808") == ""
+    assert check_codes<i64>("9223372036854775808") == "body:int_out_of_range"
+    assert check_codes<u64>("18446744073709551615") == ""
+    assert check_codes<u64>("-1") == "body:int_out_of_range"
+    assert check_codes<i64>("1e30") == "body:int_out_of_range"
+    assert message_of<u8>("256") == "integer must be between 0 and 255"
+    assert message_of<i8>("-129") == "integer must be between -128 and 127"
+}
+
+test "booleans accept the usual words" {
+    let yes = ["true", "T", "yes", "y", "on", "1"]
+    for word in yes { assert check_codes<bool>("\"$word\"") == "" }
+    assert check_codes<bool>("0") == ""
+    assert check_codes<bool>("2") == "body:bool_parsing"
+    assert check_codes<bool>("\"maybe\"") == "body:bool_parsing"
+}
+
+test "text input makes one value a list" {
+    let ctx = Context.for_text("query")
+    let input = std.json.Value.Str { value: "7" }
+    assert parse_value<Vec<i64>>(input, mut ctx)? == [7i64]
+}
+
+test "email rules match siderite" {
+    assert is_email("a@b.c")
+    assert !is_email("@b.c")
+    assert !is_email("a@bc")
+    assert !is_email("a@b@c.d")
+    assert !is_email("a b@c.d")
+}
+
+test "schemas describe constraints once per model" {
+    let registry = SchemaRegistry.new()
+    let reference = Validate.schema<Vec<Signup>>(mut registry)
+    assert reference
+        == r##"{"type":"array","items":{"$ref":"#/components/schemas/Signup"}}"##
+    let _ = Validate.schema<Signup>(mut registry)
+    let json = registry.components_json()
+    let expected = r##"{"Signup":{"type":"object","description":"The model used by Siderite's own `Signup` tests.","properties":{"login":{"type":"string","minLength":2},"age":{"anyOf":[{"type":"integer","minimum":0,"maximum":255},{"type":"null"}],"minimum":18},"tags":{"type":"array","items":{"type":"string"}}},"required":["login","tags"],"additionalProperties":false}}"##
+    assert json == expected
+}

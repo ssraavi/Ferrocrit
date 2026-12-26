@@ -1,0 +1,77 @@
+/// Queryset tests against in-memory SQLite.
+namespace hematite.orm
+
+/// The model of Siderite's ORM benchmarks.
+@derive(hematite.orm.Model, sql.Row, Eq, Show)
+@hematite.orm.Model(table: "widgets", ordering: "id")
+struct Widget {
+    @hematite.orm.Model(primary_key: true, auto: true)
+    id: i64 = 0,
+    name: str,
+    price: i64,
+    active: bool,
+}
+
+/// Creates the table and `count` widgets priced 0, 1, 2, ...
+priv fn seed(count: i64) needs { sql.Db } fails { sql.Error, Error } {
+    sql.exec_script(create_table<Widget>(.Sqlite))?
+    for i in 0..count {
+        let made = objects<Widget>().create(Widget {
+            name: "widget-$i",
+            price: i,
+            active: i % 2 == 0,
+        })?
+        assert made.id == i + 1
+    }
+}
+
+test "create table matches siderite's schema" {
+    assert create_table<Widget>(.Sqlite)
+        == r#"CREATE TABLE IF NOT EXISTS "widgets" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "name" TEXT NOT NULL, "price" INTEGER NOT NULL, "active" INTEGER NOT NULL)"#
+}
+
+test "rows are created, filtered and counted" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed(10)?
+        let active = objects<Widget>().filter(col("active").eq(true))
+        assert active.count()? == 5
+        let top = objects<Widget>().order_by([col("price").desc()]).first()?
+        assert top is .Some(widget) && widget.price == 9
+        let last = objects<Widget>().reverse().first()?
+        assert last is .Some(widget) && widget.id == 10
+        assert objects<Widget>().limit(3).count()? == 3
+        assert !objects<Widget>().filter(col("price").gt(99i64)).exists()?
+    }
+}
+
+test "get wants exactly one row" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed(3)?
+        assert objects<Widget>().get(col("id").eq(2i64))?.name == "widget-1"
+        let none = try objects<Widget>().get(col("id").eq(99i64))
+        assert none is .Err(.DoesNotExist)
+        let many = try objects<Widget>().get(col("price").ge(0i64))
+        assert many is .Err(.MultipleObjectsReturned)
+    }
+}
+
+test "only an equality on the key lifts the limit of get" {
+    let plan = Plan.from_table("widgets")
+    assert plan.clone().filter(col("id").eq(1i64)).selects_key("id")
+    assert !plan.clone().filter(col("price").eq(1i64)).selects_key("id")
+    assert !plan.clone().filter(col("id").ge(1i64)).selects_key("id")
+    let either = col("id").eq(1i64).or(col("id").eq(2i64))
+    assert !plan.filter(either).selects_key("id")
+}
+
+test "update and delete respect a limit" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed(5)?
+        let first_two = objects<Widget>().limit(2)
+        assert first_two.update([assign("price", 100i64)])? == 2
+        let costly = objects<Widget>().filter(col("price").eq(100i64))
+        assert costly.count()? == 2
+        assert costly.delete()? == 2
+        assert objects<Widget>().count()? == 3
+    }
+}

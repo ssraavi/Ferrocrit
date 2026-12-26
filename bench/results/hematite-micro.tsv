@@ -1,0 +1,12 @@
+validation/parse_value/valid	2577.5916748046875
+validation/parse_json/valid	4573.322509765625
+validation/parse_value/invalid_20_errors	3762.1802978515625
+routing/static	86.88335037231445
+routing/path_param	165.8194122314453
+extract/json_validate_respond	612.6990051269531
+orm/queryset_build	155.96701049804688
+orm/compile/sqlite	195.43568420410156
+orm/compile/postgres	199.1536407470703
+orm/sqlite_fetch_100_rows	24596.26318359375
+orm/get_by_pk	6798.017333984375
+orm/get_by_pk/raw_sql_floor	3767.430419921875

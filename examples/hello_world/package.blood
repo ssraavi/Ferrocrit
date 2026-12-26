@@ -1,0 +1,19 @@
+/// Minimal Hematite application, ported from Siderite's `hello_world`.
+Package {
+    name: "examples.hello_world"
+    version: "0.1.0"
+    entry: "examples.hello_world.main"
+    deps: [
+        Dep {
+            name: "hematite.core"
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "hematite.openapi", caps: [] }
+        Dep { name: "hematite.validation", caps: [] }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+}

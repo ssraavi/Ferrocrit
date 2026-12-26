@@ -1,0 +1,175 @@
+/// Typed request extraction and response helpers.
+///
+/// Each extractor fails with an [[ApiError]] that lists every problem.
+namespace hematite.core
+
+/// Media type of text responses.
+pub const TEXT: str = "text/plain; charset=utf-8"
+
+/// Media type of JSON bodies.
+pub const JSON: str = "application/json"
+
+/// Validates `input` and turns the recorded errors into a 422.
+priv fn validated<T: hematite.validation.Validate>(
+    input: std.json.Value,
+    move ctx: hematite.validation.Context,
+) -> T from {} fails { ApiError } {
+    match (try hematite.validation.parse_value<T>(input, mut ctx)) {
+        .Ok(value) => value,
+        .Err(_) => {
+            let errors = hematite.validation.errors_json(ctx.errors())
+            fail ApiError.unprocessable(errors)
+        }
+    }
+}
+
+/// Reads the request body as a validated JSON model.
+///
+/// Args:
+///     req: The request.
+///
+/// Returns:
+///     The model; fails with 415 for another media type and 422 for
+///     malformed or invalid JSON.
+pub fn json_body<T: hematite.validation.Validate>(req: http.Request) -> T
+    from {} fails { ApiError } {
+    if !is_json(req.header("Content-Type") ?? "") {
+        fail ApiError.new(
+            415,
+            "Expected request with `Content-Type: application/json`",
+        )
+    }
+    let input = std.json.Value.parse_bytes(req.body_bytes()) catch {
+        problem => fail ApiError.invalid(
+            "body",
+            "json_invalid",
+            "Failed to parse the request body as JSON: ${problem.format()}",
+        ),
+    }
+    validated<T>(input, hematite.validation.Context.for_json("body"))?
+}
+
+/// Returns whether a `Content-Type` is JSON or a `+json` subtype.
+priv fn is_json(content_type: str) -> bool {
+    if content_type == JSON { return true }
+    let end = content_type.find(";") ?? content_type.len()
+    let media = std.text.lower(content_type[0..end].trim())
+    media == JSON
+        || (media.starts_with("application/") && media.ends_with("+json"))
+}
+
+/// Reads the query string as a validated model.
+///
+/// A repeated key becomes a list.
+///
+/// Args:
+///     req: The request.
+///
+/// Returns:
+///     The model; fails with 422.
+pub fn query<T: hematite.validation.Validate>(req: http.Request) -> T from {}
+    fails { ApiError } {
+    let raw = std.bytes.to_str(req.query()) ?? fail ApiError.invalid(
+        "query",
+        "query_invalid",
+        "query string is not valid UTF-8",
+    )
+    let input = query_value(raw)?
+    validated<T>(input, hematite.validation.Context.for_text("query"))?
+}
+
+/// Parses `a=1&a=2&b=x` into a JSON object.
+priv fn query_value(raw: str) -> std.json.Value fails { ApiError } {
+    let pairs = http.parse_query_pairs(raw) catch {
+        problem => fail ApiError.invalid(
+            "query",
+            "query_invalid",
+            problem.describe(),
+        ),
+    }
+    let object = std.json.object()
+    for i in 0..pairs.len() {
+        let key = pairs[i].0
+        if seen_before(pairs.view_of(), i) { continue }
+        let values: buf<std.json.Value> = std.buf.new()
+        for j in i..pairs.len() {
+            if pairs[j].0 == key {
+                values.push(std.json.Value.Str { value: pairs[j].1.clone() })
+            }
+        }
+        if values.len() == 1 {
+            object.push(key, values.get(0))
+        } else {
+            object.push(key, std.json.Value.List { items: values })
+        }
+    }
+    object.finish()
+}
+
+/// Returns whether the key at `index` already occurred.
+priv fn seen_before(pairs: [(str, str)], index: u64) -> bool {
+    for i in 0..index { if pairs[i].0 == pairs[index].0 { return true } }
+    false
+}
+
+/// Reads the path parameter at `index`.
+///
+/// Args:
+///     req: The request.
+///     index: Position in the route template, from 0.
+///
+/// Returns:
+///     The parameter; fails with 422 when it does not convert.
+pub fn path<T: hematite.validation.Validate>(req: http.Request, index: u64)
+    -> T from {} fails { ApiError } {
+    let raw = req.param(index) ?? fail ApiError.invalid(
+        "path",
+        "path_invalid",
+        "path parameter is not valid UTF-8",
+    )
+    let text = ""
+    std.url.decode_segment(raw, mut text) catch {
+        std.Malformed { .. } => fail ApiError.invalid(
+            "path",
+            "path_invalid",
+            "path parameter is not valid percent-encoded UTF-8",
+        ),
+    }
+    let ctx = hematite.validation.Context.for_text("path")
+    let input = std.json.Value.Str { value: text.clone() }
+    let value = try hematite.validation.parse_value<T>(input, mut ctx)
+    value.ok() ?? fail ApiError.invalid(
+        "path",
+        "path_invalid",
+        "Invalid URL: Cannot parse `$text`",
+    )
+}
+
+/// Answers with plain text.
+///
+/// Args:
+///     status: HTTP status code.
+///     text: The body.
+///
+/// Returns:
+///     The response.
+pub fn text(status: u16, move body: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: TEXT,
+        headers: "",
+        body: .Text(body),
+    }
+}
+
+/// Answers with a JSON body.
+///
+/// Args:
+///     status: HTTP status code.
+///     value: The value to encode.
+///
+/// Returns:
+///     The response.
+pub fn json<T: std.Json>(status: u16, value: T) -> http.Response {
+    http.Response.json(status, value)
+}

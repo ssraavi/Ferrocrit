@@ -1,0 +1,220 @@
+/// Lazy, chainable queries over one model.
+///
+/// Building a queryset touches no database. The terminal functions (`all`,
+/// `get`, `create`, ...) compile it once and run one statement.
+namespace hematite.orm
+
+/// Why an ORM operation failed.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No row matched where one was required.
+    DoesNotExist,
+    /// More than one row matched where one was required.
+    MultipleObjectsReturned,
+    /// The database rejected the statement.
+    Database(sql.Error),
+}
+
+/// The rows of `M`'s table that match a query.
+@derive(Eq, Show)
+pub struct QuerySet<M> {
+    priv plan: Plan,
+}
+
+/// Selects every row of `M`, in the model's default ordering.
+pub fn objects<M: Model>() -> QuerySet<M> from {} {
+    let plan = Plan.from_table(Model.table<M>())
+    plan.columns = column_names<M>()
+    plan.ordering = Model.ordering<M>()
+    QuerySet<M> { plan }
+}
+
+/// Returns the names of the model's columns.
+priv fn column_names<M: Model>() -> Vec<str> from {} {
+    let names: Vec<str> = []
+    for column in Model.columns<M>() { names.push(column.name.clone()) }
+    names
+}
+
+/// Borrows the query built so far.
+pub fn QuerySet.plan<M>(set: QuerySet<M>) -> view Plan from { set } {
+    set.plan
+}
+
+/// Keeps rows matching `predicate`, in addition to earlier filters.
+pub fn QuerySet.filter<M>(move set: QuerySet<M>, move predicate: Expr)
+    -> QuerySet<M> {
+    set.plan.filters.push(move predicate)
+    set
+}
+
+/// Drops rows matching `predicate`.
+pub fn QuerySet.exclude<M>(move set: QuerySet<M>, move predicate: Expr)
+    -> QuerySet<M> {
+    set.plan.filters.push(Expr.not(move predicate))
+    set
+}
+
+/// Replaces the ordering.
+pub fn QuerySet.order_by<M>(move set: QuerySet<M>, move terms: Vec<Order>)
+    -> QuerySet<M> {
+    set.plan.ordering = move terms
+    set
+}
+
+/// Flips every direction; an unordered queryset sorts by key descending.
+pub fn QuerySet.reverse<M: Model>(move set: QuerySet<M>) -> QuerySet<M> {
+    if set.plan.ordering.is_empty() {
+        set.plan.ordering.push(col(Model.key<M>()).desc())
+    } else {
+        for term in mut set.plan.ordering {
+            term.descending = !term.descending
+        }
+    }
+    set
+}
+
+/// Returns at most `count` rows.
+pub fn QuerySet.limit<M>(move set: QuerySet<M>, count: u64) -> QuerySet<M> {
+    set.plan.limit = .Some(count)
+    set
+}
+
+/// Skips the first `count` rows.
+pub fn QuerySet.offset<M>(move set: QuerySet<M>, count: u64) -> QuerySet<M> {
+    set.plan.offset = count
+    set
+}
+
+/// Removes duplicate rows.
+pub fn QuerySet.distinct<M>(move set: QuerySet<M>) -> QuerySet<M> {
+    set.plan.distinct = true
+    set
+}
+
+/// Fetches every matching row.
+///
+/// Args:
+///     set: The query.
+///
+/// Returns:
+///     The rows; fails with [[Error]]`.Database`.
+pub fn QuerySet.all<M: Model + sql.Row>(set: QuerySet<M>) -> Vec<M> from {}
+    needs { sql.Db } fails { Error } {
+    try {
+        let query = compile_select(set.plan, sql.Db.dialect())?
+        sql.query_as<M>(query.text, query.params.view_of())?
+    } catch {
+        problem => fail Error.Database(problem),
+    }
+}
+
+/// Fetches the first row, or `.None`.
+pub fn QuerySet.first<M: Model + sql.Row>(move set: QuerySet<M>)
+    -> Option<M> from {} needs { sql.Db } fails { Error } {
+    let rows = set.limit(1).all()?
+    (try rows.pop()).ok()
+}
+
+/// Fetches the only row matching `predicate`.
+///
+/// The ordering is dropped: it cannot change which single row comes back.
+///
+/// Args:
+///     set: The rows to search.
+///     predicate: Condition that identifies one row.
+///
+/// Returns:
+///     The row; fails with `DoesNotExist` or `MultipleObjectsReturned`.
+pub fn QuerySet.get<M: Model + sql.Row>(
+    move set: QuerySet<M>,
+    move predicate: Expr,
+) -> M from {} needs { sql.Db } fails { Error } {
+    set.plan.filters.push(move predicate)
+    let flat = set.plan.is_flat()
+    if flat { set.plan.ordering = [] }
+    // A key matches one row at most, and SQLite reads it faster unlimited.
+    if !flat || !set.plan.selects_key(Model.key<M>()) {
+        let cap = std.num.min(set.plan.limit ?? 2, 2)
+        set.plan.limit = .Some(cap)
+    }
+    let rows = set.all()?
+    if rows.len() > 1 { fail Error.MultipleObjectsReturned }
+    rows.pop() ?? fail Error.DoesNotExist
+}
+
+/// Counts the matching rows.
+pub fn QuerySet.count<M: Model>(set: QuerySet<M>) -> u64 from {}
+    needs { sql.Db } fails { Error } {
+    try {
+        let query = compile_count(set.plan, sql.Db.dialect())?
+        sql.scalar<u64>(query.text, query.params.view_of())?
+    } catch {
+        problem => fail Error.Database(problem),
+    }
+}
+
+/// Returns whether any row matches.
+pub fn QuerySet.exists<M: Model + sql.Row>(move set: QuerySet<M>) -> bool
+    from {} needs { sql.Db } fails { Error } {
+    set.plan.ordering = []
+    set.first()? is .Some(_)
+}
+
+/// Inserts `object` and returns it as stored.
+///
+/// Args:
+///     set: Names the table; its filters do not matter.
+///     object: The row; database-generated fields are ignored.
+///
+/// Returns:
+///     The stored row, with its generated key and defaults.
+pub fn QuerySet.create<M: Model + sql.Row>(set: QuerySet<M>, object: M) -> M
+    from {} needs { sql.Db } fails { Error } {
+    try {
+        let query = compile_insert(
+            set.plan.table,
+            Model.values(object).view_of(),
+            set.plan.columns.view_of(),
+            sql.Db.dialect(),
+        )?
+        sql.returning_one<M>(query.text, query.params.view_of())?
+    } catch {
+        problem => fail Error.Database(problem),
+    }
+}
+
+/// Changes every matching row.
+///
+/// Args:
+///     set: The rows to change.
+///     values: Columns and their new values.
+///
+/// Returns:
+///     The number of rows changed.
+pub fn QuerySet.update<M: Model>(set: QuerySet<M>, values: Vec<Assignment>)
+    -> i64 from {} needs { sql.Db } fails { Error } {
+    try {
+        let key = Model.key<M>()
+        let dialect = sql.Db.dialect()
+        let query = compile_update(set.plan, key, values.view_of(), dialect)?
+        sql.exec(query.text, query.params.view_of())?
+    } catch {
+        problem => fail Error.Database(problem),
+    }
+}
+
+/// Deletes every matching row and returns how many there were.
+pub fn QuerySet.delete<M: Model>(set: QuerySet<M>) -> i64 from {}
+    needs { sql.Db } fails { Error } {
+    try {
+        let query = compile_delete(
+            set.plan,
+            Model.key<M>(),
+            sql.Db.dialect(),
+        )?
+        sql.exec(query.text, query.params.view_of())?
+    } catch {
+        problem => fail Error.Database(problem),
+    }
+}

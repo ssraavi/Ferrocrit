@@ -1,0 +1,110 @@
+/// The application service and its HTTP adapter.
+namespace hematite.core
+
+/// An application: its description, routes and handler.
+///
+/// Implement it as a `layer`. State such as a database is another service
+/// that the layer `needs`, which replaces Siderite's dependency injection.
+pub service App {
+    /// Title and version shown in the documentation.
+    fn info() -> hematite.openapi.Info
+    /// Registers every route, in the order [[App.handle]] numbers them.
+    fn routes(mut api: Api)
+    /// Answers a request for route number `route`.
+    fn handle(mut req: http.Request, route: u32) -> http.Response
+        fails { ApiError }
+}
+
+/// Paths of the generated documentation.
+pub const OPENAPI_PATH: str = "/openapi.json"
+pub const SWAGGER_PATH: str = "/docs"
+pub const REDOC_PATH: str = "/redoc"
+
+/// Prebuilt answers of the documentation routes.
+priv struct Docs {
+    priv routes: u32,
+    priv openapi: str,
+    priv swagger: str,
+    priv redoc: str,
+}
+
+/// Collects the routes of the provided [[App]].
+priv fn collect() -> Api needs { App } {
+    let api = new_api(App.info())
+    App.routes(mut api)
+    api
+}
+
+/// Renders the application's OpenAPI document.
+///
+/// Returns:
+///     The JSON text; fails when two routes or operation ids collide.
+pub fn openapi_json() -> str needs { App }
+    fails { hematite.openapi.DocumentError } {
+    collect().document.to_json()?
+}
+
+/// Builds the documentation answers once, at startup.
+priv fn build_docs() -> Docs needs { App }
+    fails { hematite.openapi.DocumentError } {
+    let api = collect()
+    let title = api.document.info.title.clone()
+    Docs {
+        routes: api.verbs.len().to_u32(),
+        openapi: api.document.to_json()?,
+        swagger: hematite.openapi.swagger_ui_html(title, OPENAPI_PATH),
+        redoc: hematite.openapi.redoc_html(title, OPENAPI_PATH),
+    }
+}
+
+/// Serves an [[App]] through `pkg/http`.
+///
+/// It adds the documentation routes, renders failures as problem documents
+/// and answers unmatched requests the way Siderite does.
+pub layer Adapter: http.App needs { App }
+    fails { hematite.openapi.DocumentError } {
+    let docs: Docs = build_docs()?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let api = collect()
+        for i in 0..api.verbs.len() {
+            let template = api.document.operations[i].path
+            b.add(api.verbs[i], template, i.to_u32())?
+        }
+        b.add(.Get, OPENAPI_PATH, docs.routes)?
+        b.add(.Get, SWAGGER_PATH, docs.routes + 1)?
+        b.add(.Get, REDOC_PATH, docs.routes + 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id < docs.routes {
+            return App.handle(mut req, req.route_id) catch {
+                problem => problem.to_response(),
+            }
+        }
+        if req.match_status == 405 {
+            return http.Response.empty(405).with_header("Allow", req.allow)
+        }
+        if req.route_id == http.NO_ROUTE {
+            let detail = "No route matches the requested path."
+            return ApiError.not_found(detail).to_response()
+        }
+        docs_response(docs, req.route_id - docs.routes)
+    }
+}
+
+/// Answers documentation route `index`.
+priv fn docs_response(docs: Docs, index: u32) -> http.Response {
+    let html = "text/html; charset=utf-8"
+    let (content_type, body) = match index {
+        0 => (JSON, docs.openapi.clone()),
+        1 => (html, docs.swagger.clone()),
+        _ => (html, docs.redoc.clone()),
+    }
+    http.Response {
+        status: 200,
+        content_type: content_type.clone(),
+        headers: "",
+        body: .Text(body),
+    }
+}

@@ -1,0 +1,67 @@
+/// Documentation pages.
+///
+/// Assets load from jsDelivr; the pages embed only the escaped document URL
+/// and title.
+namespace hematite.openapi
+
+/// Escapes text for HTML content and attributes.
+priv fn escape(text: str) -> str {
+    text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+}
+
+/// Returns the Swagger UI page.
+///
+/// Args:
+///     title: API title.
+///     spec_url: URL of the OpenAPI document.
+///
+/// Returns:
+///     An HTML page.
+pub fn swagger_ui_html(title: str, spec_url: str) -> str {
+    let name = escape(title)
+    let url = escape(spec_url)
+    """
+    <!doctype html>
+    <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>$name – Swagger UI</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css">
+    </head><body><div id="swagger-ui" data-url="$url"></div>
+    <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+    <script>
+    const el = document.getElementById("swagger-ui");
+    SwaggerUIBundle({ url: el.dataset.url, dom_id: "#swagger-ui" });
+    </script></body></html>
+    """
+}
+
+/// Returns the ReDoc page.
+///
+/// Args:
+///     title: API title.
+///     spec_url: URL of the OpenAPI document.
+///
+/// Returns:
+///     An HTML page.
+pub fn redoc_html(title: str, spec_url: str) -> str {
+    let name = escape(title)
+    let url = escape(spec_url)
+    """
+    <!doctype html>
+    <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>$name – ReDoc</title></head>
+    <body><redoc spec-url="$url"></redoc>
+    <script src="https://cdn.jsdelivr.net/npm/redoc@2/bundles/redoc.standalone.js"></script>
+    </body></html>
+    """
+}
+
+test "pages escape inputs" {
+    let page = swagger_ui_html("<x>", "/openapi.json?a=\"b\"")
+    assert page.contains("&lt;x&gt;")
+    assert page.contains("data-url=\"/openapi.json?a=&quot;b&quot;\"")
+    assert redoc_html("t", "/o").contains("spec-url=\"/o\"")
+}

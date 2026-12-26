@@ -1,0 +1,33 @@
+/// Tests of document assembly.
+namespace hematite.openapi
+
+/// Returns an operation with nothing but a route and an id.
+priv fn operation(method: str, path: str, id: str) -> Operation {
+    Operation { method: method.clone(), path: path.clone(), id: id.clone() }
+}
+
+test "paths are sorted and methods grouped" {
+    let document = Document.new(Info { title: "T", version: "1" })
+    document.add(operation("get", "/b", "b"))
+    document.add(operation("get", "/a", "a"))
+    document.add(operation("post", "/a", "c"))
+    let ok = r#""responses":{"200":{"description":"Successful Response"}}}"#
+    assert document.to_json()?
+        == "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/a\":{\"get\":{\"operationId\":\"a\",$ok,\"post\":{\"operationId\":\"c\",$ok},\"/b\":{\"get\":{\"operationId\":\"b\",$ok}}}"
+}
+
+test "duplicate routes and ids are refused" {
+    let routes = Document.new(Info { title: "T" })
+    routes.add(operation("get", "/a", "a"))
+    routes.add(operation("get", "/a", "b"))
+    assert (try routes.to_json()) is .Err(.DuplicateOperation { .. })
+    let ids = Document.new(Info { title: "T" })
+    ids.add(operation("get", "/a", "a"))
+    ids.add(operation("get", "/b", "a"))
+    assert (try ids.to_json()) is .Err(.DuplicateOperationId { .. })
+}
+
+test "a document without routes is valid json" {
+    let text = Document.new(Info { title: "T" }).to_json()?
+    assert std.json.Value.parse(text)?.is_object()
+}

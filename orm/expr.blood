@@ -1,0 +1,207 @@
+/// Expressions used in filters, assignments and orderings.
+namespace hematite.orm
+
+/// Comparison and arithmetic operators.
+@derive(Copy, Eq, Show)
+pub enum Operator { Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div }
+
+/// Text lookups, after Django's field lookups.
+@derive(Copy, Eq, Show)
+pub enum Lookup { Contains, IContains, StartsWith, EndsWith }
+
+/// A SQL expression, independent of the database that runs it.
+@derive(Eq, Show)
+pub enum Expr {
+    Column(str),
+    Value(sql.Val),
+    /// A value that could not be converted; reported when compiled.
+    Invalid(sql.Error),
+    Binary { op: Operator, left: Box<Expr>, right: Box<Expr> },
+    All(Vec<Expr>),
+    Any(Vec<Expr>),
+    Not(Box<Expr>),
+    IsNull(Box<Expr>),
+    In { left: Box<Expr>, values: Vec<Expr> },
+    Between { left: Box<Expr>, low: Box<Expr>, high: Box<Expr> },
+    Text { left: Box<Expr>, lookup: Lookup, needle: str },
+}
+
+/// Names a column.
+///
+/// Args:
+///     name: Column name, quoted when compiled.
+///
+/// Returns:
+///     The column expression.
+pub fn col(name: str) -> Expr from {} { .Column(name.clone()) }
+
+/// Wraps a bound parameter.
+///
+/// Args:
+///     value: Any value the `sql` package can bind.
+///
+/// Returns:
+///     A value expression; never pasted into the SQL text.
+pub fn val<T: sql.ToVal>(value: T) -> Expr {
+    match (try sql.ToVal.to_val(value)) {
+        .Ok(bound) => .Value(bound),
+        .Err(problem) => .Invalid(problem),
+    }
+}
+
+/// Combines two expressions with `op`.
+pub fn Expr.binary(move left: Expr, op: Operator, move right: Expr) -> Expr {
+    .Binary { op, left: Box.new(move left), right: Box.new(move right) }
+}
+
+/// `left = value`.
+pub fn Expr.eq<T: sql.ToVal>(move left: Expr, value: T) -> Expr {
+    Expr.binary(move left, .Eq, val(value))
+}
+
+/// `left <> value`.
+pub fn Expr.ne<T: sql.ToVal>(move left: Expr, value: T) -> Expr {
+    Expr.binary(move left, .Ne, val(value))
+}
+
+/// `left < value`.
+pub fn Expr.lt<T: sql.ToVal>(move left: Expr, value: T) -> Expr {
+    Expr.binary(move left, .Lt, val(value))
+}
+
+/// `left <= value`.
+pub fn Expr.le<T: sql.ToVal>(move left: Expr, value: T) -> Expr {
+    Expr.binary(move left, .Le, val(value))
+}
+
+/// `left > value`.
+pub fn Expr.gt<T: sql.ToVal>(move left: Expr, value: T) -> Expr {
+    Expr.binary(move left, .Gt, val(value))
+}
+
+/// `left >= value`.
+pub fn Expr.ge<T: sql.ToVal>(move left: Expr, value: T) -> Expr {
+    Expr.binary(move left, .Ge, val(value))
+}
+
+/// Both conditions hold; nested conjunctions are flattened.
+pub fn Expr.and(move left: Expr, move right: Expr) -> Expr {
+    match move left {
+        .All(terms) => {
+            terms.push(move right)
+            .All(terms)
+        }
+        single => .All([single, move right]),
+    }
+}
+
+/// Either condition holds; nested disjunctions are flattened.
+pub fn Expr.or(move left: Expr, move right: Expr) -> Expr {
+    match move left {
+        .Any(terms) => {
+            terms.push(move right)
+            .Any(terms)
+        }
+        single => .Any([single, move right]),
+    }
+}
+
+/// The condition does not hold.
+pub fn Expr.not(move inner: Expr) -> Expr { .Not(Box.new(move inner)) }
+
+/// `left IS NULL`.
+pub fn Expr.is_null(move left: Expr) -> Expr { .IsNull(Box.new(move left)) }
+
+/// `left IN (values)`; an empty list matches nothing.
+pub fn Expr.is_in<T: sql.ToVal>(move left: Expr, values: [T]) -> Expr {
+    let bound: Vec<Expr> = Vec.with_capacity(values.len())
+    for value in values { bound.push(val(value)) }
+    .In { left: Box.new(move left), values: bound }
+}
+
+/// `left BETWEEN low AND high`, both ends included.
+pub fn Expr.range<T: sql.ToVal>(move left: Expr, low: T, high: T) -> Expr {
+    .Between {
+        left: Box.new(move left),
+        low: Box.new(val(low)),
+        high: Box.new(val(high)),
+    }
+}
+
+/// Builds a text lookup.
+priv fn text_lookup(move left: Expr, lookup: Lookup, needle: str) -> Expr {
+    .Text { left: Box.new(move left), lookup, needle: needle.clone() }
+}
+
+/// Case-sensitive substring match.
+pub fn Expr.contains(move left: Expr, needle: str) -> Expr {
+    text_lookup(move left, .Contains, needle)
+}
+
+/// Case-insensitive substring match.
+pub fn Expr.icontains(move left: Expr, needle: str) -> Expr {
+    text_lookup(move left, .IContains, needle)
+}
+
+/// Case-sensitive prefix match.
+pub fn Expr.starts_with(move left: Expr, needle: str) -> Expr {
+    text_lookup(move left, .StartsWith, needle)
+}
+
+/// Case-sensitive suffix match.
+pub fn Expr.ends_with(move left: Expr, needle: str) -> Expr {
+    text_lookup(move left, .EndsWith, needle)
+}
+
+/// Returns whether the expression is `column = value`.
+pub fn Expr.is_equality_on(e: Expr, column: str) -> bool {
+    match e {
+        .Binary { op: .Eq, left, right } => {
+            let named = match left.view() {
+                .Column(name) => name == column,
+                _ => false,
+            }
+            named && right.view() is .Value(_)
+        }
+        _ => false,
+    }
+}
+
+/// One `ORDER BY` term.
+@derive(Eq, Show)
+pub struct Order {
+    pub expr: Expr,
+    pub descending: bool = false,
+}
+
+/// Orders by the expression, smallest first.
+pub fn Expr.asc(move expr: Expr) -> Order { Order { expr } }
+
+/// Orders by the expression, largest first.
+pub fn Expr.desc(move expr: Expr) -> Order {
+    Order { expr, descending: true }
+}
+
+/// A column and the value to store in it.
+@derive(Eq, Show)
+pub struct Assignment {
+    pub column: str,
+    pub value: Expr,
+}
+
+/// Assigns a value to a column.
+///
+/// Args:
+///     column: Column name.
+///     value: Any value the `sql` package can bind.
+///
+/// Returns:
+///     The assignment.
+pub fn assign<T: sql.ToVal>(column: str, value: T) -> Assignment {
+    Assignment { column: column.clone(), value: val(value) }
+}
+
+/// Assigns an expression to a column, such as `likes + 1`.
+pub fn assign_expr(column: str, move value: Expr) -> Assignment {
+    Assignment { column: column.clone(), value }
+}

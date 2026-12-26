@@ -1,0 +1,96 @@
+/// SQL text tests ported from `siderite-backends`' compiler tests.
+namespace hematite.orm
+
+/// Selects from the table the original tests use.
+priv fn posts() -> Plan { Plan.from_table("posts") }
+
+/// Compiles for PostgreSQL.
+priv fn pg(plan: Plan) -> str fails { sql.Error } {
+    compile_select(plan, .Postgres)?.text
+}
+
+/// Compiles for SQLite.
+priv fn lite(plan: Plan) -> str fails { sql.Error } {
+    compile_select(plan, .Sqlite)?.text
+}
+
+test "comparison and placeholders" {
+    let plan = posts()
+        .filter(col("likes").ge(10i64))
+        .filter(col("title").eq("x"))
+    let query = compile_select(plan, .Postgres)?
+    assert query.text
+        == r#"SELECT * FROM "posts" WHERE (("likes" >= $1) AND ("title" = $2))"#
+    assert query.params == [sql.Val.Int(10), sql.Val.Text("x")]
+    assert lite(plan)?
+        == r#"SELECT * FROM "posts" WHERE (("likes" >= ?) AND ("title" = ?))"#
+}
+
+test "expressions and arithmetic" {
+    let doubled = Expr.binary(col("dislikes"), .Mul, val(2i64))
+    let plan = posts().filter(Expr.binary(col("likes"), .Gt, doubled))
+    assert pg(plan)?
+        == r#"SELECT * FROM "posts" WHERE ("likes" > ("dislikes" * $1))"#
+}
+
+test "string lookups escape wildcards" {
+    let plan = posts().filter(col("title").icontains("50%_off"))
+    let query = compile_select(plan, .Postgres)?
+    assert query.text
+        == r#"SELECT * FROM "posts" WHERE ("title" ILIKE $1 ESCAPE '\')"#
+    assert query.params == [sql.Val.Text(r"%50\%\_off%")]
+    assert lite(plan)?
+        == r#"SELECT * FROM "posts" WHERE (LOWER("title") LIKE LOWER(?) ESCAPE '\')"#
+}
+
+test "sqlite case-sensitive lookups avoid like" {
+    assert lite(posts().filter(col("title").contains("Rust")))?
+        == r#"SELECT * FROM "posts" WHERE (instr("title", ?) > 0)"#
+    assert lite(posts().filter(col("title").starts_with("Ab")))?
+        == r#"SELECT * FROM "posts" WHERE (substr("title", 1, 2) = ?)"#
+    assert lite(posts().filter(col("title").ends_with("é!")))?
+        == r#"SELECT * FROM "posts" WHERE (substr("title", -2) = ?)"#
+    let prefix = posts().filter(col("title").starts_with("Ab"))
+    assert compile_select(prefix, .Postgres)?.params
+        == [sql.Val.Text("Ab%")]
+}
+
+test "null, in, range and boolean logic" {
+    let likes: Vec<i64> = [1, 2]
+    let plan = posts().filter(
+        col("likes").is_in(likes.view_of())
+            .or(col("likes").range(5i64, 9i64))
+            .or(Expr.not(col("title").is_null())),
+    )
+    assert pg(plan)?
+        == r#"SELECT * FROM "posts" WHERE (("likes" IN ($1, $2)) OR ("likes" BETWEEN $3 AND $4) OR (NOT ("title" IS NULL)))"#
+    let none: Vec<i64> = []
+    assert pg(posts().filter(col("likes").is_in(none.view_of())))?
+        == r#"SELECT * FROM "posts" WHERE (1=0)"#
+}
+
+test "comparing with null uses is null" {
+    let missing: Option<i64> = .None
+    assert pg(posts().filter(col("a").eq(missing)))?
+        == r#"SELECT * FROM "posts" WHERE ("a" IS NULL)"#
+    assert pg(posts().filter(col("a").ne(missing)))?
+        == r#"SELECT * FROM "posts" WHERE ("a" IS NOT NULL)"#
+}
+
+test "ordering, pagination and sqlite offset" {
+    let plan = posts()
+        .order_by(col("likes").desc())
+        .order_by(col("title").asc())
+        .offset(20)
+    assert pg(plan)?
+        == r#"SELECT * FROM "posts" ORDER BY "likes" DESC, "title" ASC OFFSET 20"#
+    assert lite(plan)?
+        == r#"SELECT * FROM "posts" ORDER BY "likes" DESC, "title" ASC LIMIT -1 OFFSET 20"#
+    assert pg(posts().limit(10).offset(5))?
+        == r#"SELECT * FROM "posts" LIMIT 10 OFFSET 5"#
+}
+
+test "identifiers are quoted" {
+    assert pg(Plan.from_table("we\"ird"))? == r#"SELECT * FROM "we""ird""#
+    assert pg(Plan.from_table("é\"x"))? == r#"SELECT * FROM "é""x""#
+}

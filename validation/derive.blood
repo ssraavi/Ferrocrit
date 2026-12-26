@@ -1,0 +1,324 @@
+/// Compile-time implementation of `@derive(hematite.validation.Validate)`.
+///
+/// This replaces the `#[derive(Validate, Schema)]` procedural macros of
+/// `siderite-macros`: one derive writes both the reader and the schema.
+namespace hematite.validation
+
+/// The functions and types that generated code refers to.
+priv struct Uses {
+    priv spec: std.meta.Def,
+    priv config: std.meta.Def,
+    priv describe: std.meta.Def,
+    priv model_schema: std.meta.Def,
+    priv enter: std.meta.Def,
+    priv leave: std.meta.Def,
+    priv read: std.meta.Def,
+    priv read_present: std.meta.Def,
+    priv replace: std.meta.Def,
+    priv take: std.meta.Def,
+}
+
+/// Resolves the definitions listed by the trait's `uses`.
+priv fn resolve_uses(s: std.meta.Schema) -> Uses fails { std.meta.Refused } {
+    Uses {
+        spec: declared(s, "FieldSpec")?,
+        config: declared(s, "ModelConfig")?,
+        describe: declared(s, "describe_field")?,
+        model_schema: declared(s, "model_schema")?,
+        enter: declared(s, "enter_model")?,
+        leave: declared(s, "leave_model")?,
+        read: declared(s, "read_field")?,
+        read_present: declared(s, "read_present")?,
+        replace: declared(s, "replace_default")?,
+        take: declared(s, "take")?,
+    }
+}
+
+/// Resolves one name of this namespace.
+priv fn declared(s: std.meta.Schema, name: str) -> std.meta.Def
+    fails { std.meta.Refused } {
+    std.meta.declared_use(s, "hematite.validation.$name")?
+}
+
+/// Returns a refusal located at `field`.
+priv fn refused(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// Returns the named fields of the derive target.
+priv fn model_fields(s: std.meta.Schema) -> Vec<std.meta.Field>
+    fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        .Struct { linear: false, fields } => {
+            if std.meta.is_positional(fields.view_of()) {
+                fail refused("", "Validate needs named fields")
+            }
+            fields
+        }
+        _ => fail refused("", "Validate can only be derived for a struct"),
+    }
+}
+
+/// Returns whether a field may be missing: an `Option` or a default.
+priv fn is_optional(s: std.meta.Schema, f: std.meta.Field) -> bool {
+    if !(f.default is std.meta.Default.Required) { return true }
+    match s.types[f.ty.id] {
+        .Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            info.path == "std.Option" || info.generic_path == "std.Option"
+        }
+        _ => false,
+    }
+}
+
+/// Returns `flag` when the attribute `key` is written on `f`.
+priv fn flag_of(f: std.meta.Field, key: str, flag: u64) -> u64
+    fails { std.meta.Refused } {
+    if std.meta.has_attr(f.attrs, key)? { flag } else { 0 }
+}
+
+/// Reads a length attribute, refusing negative values.
+priv fn length_of(f: std.meta.Field, key: str) -> u64
+    fails { std.meta.Refused } {
+    let value = std.meta.attr_int(f.attrs, key, 0)?
+    if value < 0 { fail refused(f.name, "$key must not be negative") }
+    value.to_u64()
+}
+
+/// Names the value of one field in a struct literal.
+priv fn init(name: str, value: std.meta.Expr) -> std.meta.FieldInit {
+    std.meta.FieldInit { name: name.clone(), value }
+}
+
+/// Builds an `i64` literal.
+priv fn signed_lit(mut b: std.meta.Builder, value: i64) -> std.meta.Expr {
+    std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.I64 { value } },
+    )
+}
+
+/// Builds the `FieldSpec` literal of a field.
+priv fn spec_expr(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: Uses,
+    f: std.meta.Field,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let email = std.meta.attr_bool(f.attrs, "email")?
+    let flags: u64 = flag_of(f, "min_length", HAS_MIN_LENGTH)?
+        | flag_of(f, "max_length", HAS_MAX_LENGTH)?
+        | flag_of(f, "gt", HAS_GT)?
+        | flag_of(f, "ge", HAS_GE)?
+        | flag_of(f, "lt", HAS_LT)?
+        | flag_of(f, "le", HAS_LE)?
+        | flag_of(f, "multiple_of", HAS_MULTIPLE_OF)?
+        | (if email { IS_EMAIL } else { 0 })
+    let key = f.name.clone()
+    let alias = std.meta.attr_str(f.attrs, "alias", "")?
+    let required = !is_optional(s, f)
+    let min_length = length_of(f, "min_length")?
+    let max_length = length_of(f, "max_length")?
+    let gt = std.meta.attr_int(f.attrs, "gt", 0)?
+    let ge = std.meta.attr_int(f.attrs, "ge", 0)?
+    let lt = std.meta.attr_int(f.attrs, "lt", 0)?
+    let le = std.meta.attr_int(f.attrs, "le", 0)?
+    let multiple_of = std.meta.attr_int(f.attrs, "multiple_of", 0)?
+    let inits: Vec<std.meta.FieldInit> = [
+        init("key", quote { $key }),
+        init("alias", quote { $alias }),
+        init("required", quote { $required }),
+        init("flags", quote { $flags }),
+        init("min_length", quote { $min_length }),
+        init("max_length", quote { $max_length }),
+        init("gt", signed_lit(mut b, gt)),
+        init("ge", signed_lit(mut b, ge)),
+        init("lt", signed_lit(mut b, lt)),
+        init("le", signed_lit(mut b, le)),
+        init("multiple_of", signed_lit(mut b, multiple_of)),
+    ]
+    std.meta.quote_record(mut b, uses.spec, inits)
+}
+
+/// Builds the `ModelConfig` literal from the model's header attributes.
+priv fn config_expr(mut b: std.meta.Builder, s: std.meta.Schema, uses: Uses)
+    -> std.meta.Expr fails { std.meta.Refused } {
+    let attrs = std.meta.def_attrs(s, s.target)
+    let inits: Vec<std.meta.FieldInit> = []
+    let keys: Vec<str> = [
+        "strict",
+        "extra_forbid",
+        "str_strip_whitespace",
+        "str_to_lower",
+        "str_to_upper",
+    ]
+    for key in keys {
+        let value = std.meta.attr_bool(attrs, key)?
+        inits.push(std.meta.FieldInit {
+            name: key.clone(),
+            value: quote { $value },
+        })
+    }
+    std.meta.quote_record(mut b, uses.config, inits)
+}
+
+/// Builds the body of `read`.
+///
+/// Every field is read before any is unwrapped, so one request reports all
+/// of its problems. Fields with a declared default keep it until the model
+/// is built, and are then overwritten when the input has them.
+priv fn read_body(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: Uses,
+    fields: Vec<std.meta.Field>,
+    option: std.meta.Def,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let input = std.meta.param(mut b, 0)
+    let ctx = std.meta.param(mut b, 1)
+    let config = config_expr(mut b, s, uses)?
+    let config_ty = std.meta.push_ty(
+        mut b,
+        std.meta.TyNode.Named { def: uses.config, args: [] },
+    )
+    let enter = uses.enter
+    let steps: Vec<std.meta.Step> = [std.meta.Step.Let {
+        name: "previous",
+        ty: config_ty,
+        value: quote { $enter($input, mut $ctx, $config)? },
+    }]
+    let known: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let defaults: Vec<std.meta.Step> = []
+    let target_ty = std.meta.push_ty(
+        mut b,
+        std.meta.TyNode.Named { def: s.target, args: [] },
+    )
+    let model = std.meta.local(mut b, "model")
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let spec = spec_expr(mut b, s, uses, f)?
+        let key = f.name.clone()
+        known.push(quote { $key })
+        let alias = std.meta.attr_str(f.attrs, "alias", "")?
+        if !alias.is_empty() { known.push(quote { $alias }) }
+        let has_default = !(f.default is std.meta.Default.Required)
+        let name = std.meta.numbered("field_", i)
+        let slot_ty = std.meta.push_ty(
+            mut b,
+            std.meta.TyNode.Named { def: option, args: [f.ty] },
+        )
+        let read = if has_default { uses.read_present } else { uses.read }
+        steps.push(std.meta.Step.Let {
+            name: name.clone(),
+            ty: slot_ty,
+            value: quote { $read::<$(f.ty)>($input, mut $ctx, $spec) },
+        })
+        let slot = std.meta.local(mut b, name)
+        if has_default {
+            let target = std.meta.field_expr(mut b, model, f.name)
+            let replace = uses.replace
+            defaults.push(std.meta.Step.Do {
+                expr: quote { $replace::<$(f.ty)>(mut $target, move $slot) },
+            })
+            continue
+        }
+        let take = uses.take
+        inits.push(std.meta.FieldInit {
+            name: f.name.clone(),
+            value: quote { $take::<$(f.ty)>(move $slot)? },
+        })
+    }
+    let leave = uses.leave
+    let previous = std.meta.local(mut b, "previous")
+    steps.push(std.meta.Step.Do {
+        expr: quote { $leave($input, mut $ctx, [..$known], $previous) },
+    })
+    let record = std.meta.quote_record(mut b, s.target, inits)
+    if defaults.is_empty() { return std.meta.seq(mut b, steps, record) }
+    steps.push(std.meta.Step.Let {
+        name: "model",
+        ty: target_ty,
+        value: record,
+    })
+    for step in defaults { steps.push(step.clone()) }
+    std.meta.seq(mut b, steps, model)
+}
+
+/// Builds the body of `describe`: one property per field.
+priv fn describe_body(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: Uses,
+    fields: Vec<std.meta.Field>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let shape = std.meta.param(mut b, 0)
+    let registry = std.meta.param(mut b, 1)
+    let steps: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let spec = spec_expr(mut b, s, uses, f)?
+        let about = f.doc.clone()
+        let describe = uses.describe
+        steps.push(quote {
+            $describe::<$(f.ty)>(mut $shape, mut $registry, $spec, $about)
+        })
+    }
+    std.meta.block_stmts(mut b, steps)
+}
+
+/// Builds the body of `schema`: a reference to the registered model.
+priv fn schema_body(mut b: std.meta.Builder, s: std.meta.Schema, uses: Uses)
+    -> std.meta.Expr fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let name = info.name.clone()
+    let doc = info.doc.clone()
+    let registry = std.meta.param(mut b, 0)
+    let config = config_expr(mut b, s, uses)?
+    let target_ty = std.meta.push_ty(
+        mut b,
+        std.meta.TyNode.Named { def: s.target, args: [] },
+    )
+    let schema = uses.model_schema
+    quote { $schema::<$(target_ty)>(mut $registry, $name, $config, $doc) }
+}
+
+/// Builds the three trait functions of a model.
+priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan
+    fails { std.meta.Refused } {
+    let fields = model_fields(s)?
+    let uses = resolve_uses(s)?
+    let option = std.meta.declared_use(s, "std.Option")?
+    let b = std.meta.builder(s)
+    let read = read_body(mut b, s, uses, fields, option)?
+    let schema = schema_body(mut b, s, uses)?
+    let describe = describe_body(mut b, s, uses, fields)?
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "read", overflow: .Default, body: read },
+        std.meta.ImplFn { name: "schema", overflow: .Default, body: schema },
+        std.meta.ImplFn {
+            name: "describe",
+            overflow: .Default,
+            body: describe,
+        },
+    ])
+}
+
+/// Entry point named by `@deriver` on [[Validate]].
+///
+/// Args:
+///     s: Reflection data of the type being derived.
+///
+/// Returns:
+///     The generated impl, or a refusal naming the offending field.
+@budget(max_steps: 4000000)
+pub fn derive_validate(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_validate(s)?
+    } catch {
+        std.meta.Refused { field, reason } => {
+            std.meta.DerivePlan.Refuse { field, reason }
+        }
+    }
+}

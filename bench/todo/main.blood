@@ -1,0 +1,143 @@
+/// Todo API benchmark application on SQLite.
+namespace bench.todo
+
+/// A stored todo returned by the benchmark API.
+@derive(
+    hematite.orm.Model,
+    hematite.validation.Validate,
+    sql.Row,
+    std.Json,
+    Eq,
+    Show,
+)
+@hematite.orm.Model(table: "todos", ordering: "-id")
+struct Todo {
+    /// Database-generated identifier.
+    @hematite.orm.Model(primary_key: true, auto: true)
+    id: i64 = 0,
+    /// The task title.
+    @hematite.validation.Validate(min_length: 1, max_length: 280)
+    title: str,
+    /// Whether the task is complete.
+    done: bool,
+}
+
+/// Request body for creating a todo.
+@derive(hematite.validation.Validate)
+struct NewTodo {
+    /// The task title.
+    @hematite.validation.Validate(min_length: 1, max_length: 280)
+    title: str,
+}
+
+/// Route numbers, in the order `Todos.routes` adds them.
+priv const HEALTH: u32 = 0
+priv const LIST: u32 = 1
+priv const GET: u32 = 2
+
+/// The application.
+pub layer Todos: hematite.core.App needs { sql.Db } {
+    fn info() -> hematite.openapi.Info {
+        hematite.openapi.Info { title: "Todo Benchmark", version: "1.0.0" }
+    }
+
+    fn routes(mut api: hematite.core.Api) {
+        let health = api.route(.Get, "/health", "health").returns_text(200)
+        api.add(move health)
+        let list = api.route(.Get, "/todos", "list_todos")
+            .returns_json<Vec<Todo>>(200)
+            .fallible()
+        api.add(move list)
+        let one = api.route(.Get, "/todos/{id}", "get_todo")
+            .path<i64>("id")
+            .returns_json<Todo>(200)
+            .fallible()
+        api.add(move one)
+        let create = api.route(.Post, "/todos", "create_todo")
+            .body<NewTodo>()
+            .returns_json<Todo>(201)
+            .fallible()
+        api.add(move create)
+    }
+
+    fn handle(mut req: http.Request, route: u32) -> http.Response
+        fails { hematite.core.ApiError } {
+        match route {
+            HEALTH => hematite.core.text(200, "ok")
+            LIST => list_todos()?
+            GET => get_todo(hematite.core.path<i64>(req, 0)?)?
+            _ => create_todo(hematite.core.json_body<NewTodo>(req)?)?
+        }
+    }
+}
+
+/// Lists the 20 newest todos.
+priv fn list_todos() -> http.Response needs { sql.Db }
+    fails { hematite.core.ApiError } {
+    let items = hematite.orm.objects<Todo>().limit(20).all() catch {
+        problem => fail hematite.core.ApiError.from_orm(problem),
+    }
+    hematite.core.json(200, items)
+}
+
+/// Fetches one todo by its key.
+priv fn get_todo(id: i64) -> http.Response needs { sql.Db }
+    fails { hematite.core.ApiError } {
+    let by_id = hematite.orm.col("id").eq(id)
+    let item = hematite.orm.objects<Todo>().get(by_id) catch {
+        problem => fail hematite.core.ApiError.from_orm(problem),
+    }
+    hematite.core.json(200, item)
+}
+
+/// Stores a todo.
+priv fn create_todo(body: NewTodo) -> http.Response needs { sql.Db }
+    fails { hematite.core.ApiError } {
+    let draft = Todo { title: body.title.clone(), done: false }
+    let stored = hematite.orm.objects<Todo>().create(draft) catch {
+        problem => fail hematite.core.ApiError.from_orm(problem),
+    }
+    hematite.core.json(201, stored)
+}
+
+/// Readers opened beside the one writer, as in Siderite's benchmark.
+priv const READERS: u64 = 10
+
+/// Serves `PATH` on `127.0.0.1:PORT`.
+///
+/// `SQLITE_SYNC=FULL` flushes every commit to disk; the default, `NORMAL`,
+/// flushes at checkpoints. Both use the write-ahead log.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: todo PORT PATH")
+            return 2
+        }
+        try {
+            let port = std.num.parse_u16(args[0])?
+            let full = std.sys.Env.var("SQLITE_SYNC") is .Some(mode)
+                && mode == "FULL"
+            provide { sql.sqlite.Open(args[1], readers: READERS) } {
+                if full {
+                    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+                }
+                sql.exec_script(hematite.orm.create_table<Todo>(.Sqlite))?
+                provide { Todos, hematite.core.Adapter } {
+                    std.sys.Stdio.eprintln("Serving on 127.0.0.1:$port")
+                    hematite.core.serve(hematite.core.ServeConfig { port })?
+                }
+            }
+            0
+        } catch {
+            sql.Error.Busy => {
+                std.sys.Stdio.eprintln("The database is locked")
+                1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("Cannot serve; check PORT and PATH")
+                1
+            }
+        }
+    }
+}

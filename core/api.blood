@@ -1,0 +1,146 @@
+/// Route declarations that also document the API.
+///
+/// Siderite derives a route's documentation from its handler's signature.
+/// Blood has no attribute macros on plain functions, so each route states
+/// its inputs and output next to its path.
+namespace hematite.core
+
+/// A route under construction; finish it by calling [[Api.add]].
+pub struct Route {
+    priv verb: http.Method,
+    priv operation: hematite.openapi.Operation,
+    priv registry: hematite.validation.SchemaRegistry,
+}
+
+/// The routes and document of an application.
+pub struct Api {
+    priv document: hematite.openapi.Document,
+    priv verbs: Vec<http.Method>,
+}
+
+/// Creates an API without routes.
+priv fn new_api(move info: hematite.openapi.Info) -> Api {
+    Api { document: hematite.openapi.Document.new(move info), verbs: [] }
+}
+
+/// Starts a route.
+///
+/// Args:
+///     api: The application's API.
+///     verb: HTTP method.
+///     template: Path such as `"/todos/{id}"`.
+///     name: Unique operation id.
+///
+/// Returns:
+///     The route, to describe and pass to [[Api.add]].
+pub fn Api.route(
+    mut api: Api,
+    verb: http.Method,
+    template: str,
+    name: str,
+) -> Route {
+    let registry = std.mem.replace(
+        mut api.document.registry,
+        hematite.validation.SchemaRegistry.new(),
+    )
+    Route {
+        verb,
+        operation: hematite.openapi.Operation {
+            method: std.text.lower(http.method_name(verb)),
+            path: template.clone(),
+            id: name.clone(),
+        },
+        registry,
+    }
+}
+
+/// Registers a route.
+///
+/// A handler receives the number of its route: 0 for the first one added.
+pub fn Api.add(mut api: Api, move route: Route) {
+    let Route { verb, operation, registry } = move route
+    api.document.registry = registry
+    api.document.add(move operation)
+    api.verbs.push(verb)
+}
+
+/// Sets the one-line description.
+pub fn Route.summary(move route: Route, text: str) -> Route {
+    route.operation.summary = text.clone()
+    route
+}
+
+/// Adds a tag that groups routes in the documentation.
+pub fn Route.tag(move route: Route, name: str) -> Route {
+    route.operation.tags.push(name.clone())
+    route
+}
+
+/// Documents a path parameter read with [[path]].
+pub fn Route.path<T: hematite.validation.Validate>(
+    move route: Route,
+    name: str,
+) -> Route {
+    let schema = hematite.validation.Validate.schema<T>(mut route.registry)
+    route.operation.parameters.push(
+        hematite.openapi.parameter_json(name, "path", true, schema),
+    )
+    route
+}
+
+/// Documents the query model read with [[query]], one parameter per field.
+pub fn Route.query<T: hematite.validation.Validate>(move route: Route)
+    -> Route {
+    let shape = hematite.validation.ObjectShape.new()
+    hematite.validation.Validate.describe<T>(mut shape, mut route.registry)
+    for property in shape.properties {
+        route.operation.parameters.push(hematite.openapi.parameter_json(
+            property.name,
+            "query",
+            property.required,
+            property.schema,
+        ))
+    }
+    route
+}
+
+/// Documents the JSON body read with [[json_body]].
+pub fn Route.body<T: hematite.validation.Validate>(move route: Route)
+    -> Route {
+    let schema = hematite.validation.Validate.schema<T>(mut route.registry)
+    route.operation.request = .Some(hematite.openapi.Content {
+        media_type: JSON,
+        schema,
+    })
+    route
+}
+
+/// Documents a plain-text answer.
+pub fn Route.returns_text(move route: Route, status: u16) -> Route {
+    route.operation.status = status
+    route.operation.response = .Some(hematite.openapi.Content {
+        media_type: TEXT,
+        schema: "{\"type\":\"string\"}",
+    })
+    route
+}
+
+/// Documents a JSON answer of type `T`.
+pub fn Route.returns_json<T: hematite.validation.Validate>(
+    move route: Route,
+    status: u16,
+) -> Route {
+    let schema = hematite.validation.Validate.schema<T>(mut route.registry)
+    route.operation.status = status
+    route.operation.response = .Some(hematite.openapi.Content {
+        media_type: JSON,
+        schema,
+    })
+    route
+}
+
+/// Documents that the handler can answer with an [[ApiError]].
+pub fn Route.fallible(move route: Route) -> Route {
+    route.operation.fallible = true
+    route
+}

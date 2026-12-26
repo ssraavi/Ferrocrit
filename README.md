@@ -1,0 +1,88 @@
+# Hematite
+
+A web framework for [Blood](https://github.com/anomalyco/blood) with typed
+routes, Pydantic-style validation, OpenAPI 3.1 and a Django-style ORM. It is a
+port of [Siderite](https://github.com/ssraavi/siderite), which is written in
+Rust.
+
+> **Experimental.** This is a first slice of Siderite, not all of it, and
+> Blood itself is pre-alpha. Do not use it in production.
+> [What is and isn't ported](docs/MIGRATION.md)
+
+```blood
+@derive(hematite.validation.Validate, std.Json)
+struct Message {
+    @hematite.validation.Validate(min_length: 1, max_length: 280)
+    message: str,
+}
+
+pub layer Hello: hematite.core.App {
+    fn info() -> hematite.openapi.Info {
+        hematite.openapi.Info { title: "Hello", version: "1.0.0" }
+    }
+
+    fn routes(mut api: hematite.core.Api) {
+        let echo = api.route(.Post, "/echo", "echo")
+            .body<Message>()
+            .returns_json<Message>(200)
+        api.add(move echo)
+    }
+
+    fn handle(mut req: http.Request, route: u32) -> http.Response
+        fails { hematite.core.ApiError } {
+        let message = hematite.core.json_body<Message>(req)?
+        hematite.core.json(200, message)
+    }
+}
+```
+
+Invalid input is answered with a `422` problem document that lists every
+error. The API is described at `/openapi.json`, `/docs` and `/redoc`.
+
+## Try it
+
+You need Blood 0.0.23 and Clang 16 or newer.
+[Install Blood](https://github.com/anomalyco/blood#get-started), then:
+
+```sh
+blood run examples.hello_world.main
+curl 'http://127.0.0.1:8000/hello/world?shout=yes'
+```
+
+## Packages
+
+| Package | Contents |
+|---|---|
+| [`hematite.core`](core/README.md) | Routes, extractors, errors, server |
+| [`hematite.validation`](validation/README.md) | Decoding, rules, JSON Schema |
+| [`hematite.openapi`](openapi/README.md) | OpenAPI document and pages |
+| [`hematite.orm`](orm/README.md) | Models, querysets, SQL compiler |
+
+`examples/hello_world` is the smallest application, and `bench/todo` is a CRUD
+API on SQLite.
+
+## Compared with Siderite
+
+| | Siderite | Hematite |
+|---|---|---|
+| `POST /echo` (JSON) | 103,139 req/s | 266,032 req/s |
+| `GET /todos` (20 rows, SQLite) | 37,978 req/s | 29,200 req/s |
+| `POST /todos` (SQLite, every commit flushed) | 13,699 req/s | 6,533 req/s |
+
+One server core. Hematite is faster until a request reaches the database, and
+slower after that. [All results, method and caveats](docs/BENCHMARKS.md)
+
+## Development
+
+```sh
+blood check
+blood test
+blood lint
+```
+
+Lines are at most 79 characters, except SQL, JSON, HTML and other text that
+cannot be split. See also [Architecture](docs/ARCHITECTURE.md).
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

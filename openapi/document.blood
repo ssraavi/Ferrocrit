@@ -1,0 +1,238 @@
+/// Assembles an OpenAPI 3.1 document from described operations.
+namespace hematite.openapi
+
+/// The OpenAPI version written to every document.
+pub const VERSION: str = "3.1.0"
+
+/// Title and version of an API.
+@derive(Eq, Show)
+pub struct Info {
+    pub title: str,
+    pub version: str = "0.1.0",
+    pub description: str = "",
+}
+
+/// Why a document cannot be built.
+@derive(Eq, Show)
+pub enum DocumentError {
+    /// The same method was registered twice on one path.
+    DuplicateOperation { method: str, path: str },
+    /// Two operations share an `operationId`.
+    DuplicateOperationId { id: str },
+}
+
+/// One operation: a method on a path, with its inputs and outputs.
+pub struct Operation {
+    /// Lower-case HTTP method.
+    pub method: str,
+    /// Path template, such as `"/todos/{id}"`.
+    pub path: str,
+    /// Unique name; empty to leave it out.
+    pub id: str = "",
+    /// One-line description.
+    pub summary: str = "",
+    /// Groups shown by documentation pages.
+    pub tags: Vec<str> = [],
+    /// Status of the successful response.
+    pub status: u16 = 200,
+    /// Media type and schema of the successful response.
+    pub response: Option<Content> = .None,
+    /// Whether errors are documented as problem documents.
+    pub fallible: bool = false,
+    /// Media type and schema of the request body.
+    pub request: Option<Content> = .None,
+    /// Path and query parameters, as JSON objects.
+    pub parameters: Vec<str> = [],
+}
+
+/// A media type and the JSON Schema of its content.
+@derive(Eq, Show)
+pub struct Content {
+    pub media_type: str,
+    pub schema: str,
+}
+
+/// Name and schema of the problem document used for errors.
+priv const PROBLEM: str = "Problem"
+priv const PROBLEM_SCHEMA: str = r#"{"type":"object","properties":{"type":{"type":"string"},"title":{"type":"string"},"status":{"type":"integer"},"detail":{"type":"string"},"errors":{},"code":{"type":"string"}},"required":["type","title","status"]}"#
+
+/// Collects operations that share one schema registry.
+pub struct Document {
+    pub info: Info,
+    pub registry: hematite.validation.SchemaRegistry,
+    pub operations: Vec<Operation>,
+}
+
+/// Starts a document.
+///
+/// Args:
+///     info: Title and version of the API.
+///
+/// Returns:
+///     A document without operations.
+pub fn Document.new(move info: Info) -> Document {
+    Document {
+        info,
+        registry: hematite.validation.SchemaRegistry.new(),
+        operations: [],
+    }
+}
+
+/// Adds an operation.
+///
+/// Args:
+///     document: The document to extend.
+///     operation: The operation; its schemas must use `document.registry`.
+pub fn Document.add(mut document: Document, move operation: Operation) {
+    if operation.fallible && document.registry.begin(PROBLEM) {
+        document.registry.define(PROBLEM, PROBLEM_SCHEMA.clone())
+    }
+    document.operations.push(move operation)
+}
+
+/// Writes one parameter object.
+///
+/// Args:
+///     name: Parameter name.
+///     location: `"path"` or `"query"`.
+///     required: Whether it must be present.
+///     schema: JSON Schema text.
+///
+/// Returns:
+///     The parameter as JSON.
+pub fn parameter_json(
+    name: str,
+    location: str,
+    required: bool,
+    schema: str,
+) -> str {
+    let quoted = std.json.encode(name)
+    let out = "{\"name\":$quoted,\"in\":\"$location\","
+    out.push("\"required\":$required,\"schema\":$schema}")
+    out
+}
+
+/// Renders the document as JSON, with paths in alphabetical order.
+///
+/// Args:
+///     document: The described API.
+///
+/// Returns:
+///     The document; fails on duplicate operations or operation ids.
+pub fn Document.to_json(document: Document) -> str fails { DocumentError } {
+    document.check_unique()?
+    let order: Vec<u64> = []
+    for i in 0..document.operations.len() { order.push(i) }
+    let ops = document.operations.view_of()
+    order.sort_by { a, b => ops[a].path.cmp(ops[b].path) }
+    let out = "{\"openapi\":\"$VERSION\",\"info\":"
+    push_info(mut out, document.info)
+    out.push(",\"paths\":{")
+    for i in 0..order.len() {
+        let op = ops[order[i]]
+        let same_path = i > 0 && ops[order[i - 1]].path == op.path
+        if same_path {
+            out.push(",")
+        } else {
+            if i > 0 { out.push("},") }
+            out.push(std.json.encode(op.path))
+            out.push(":{")
+        }
+        push_operation(mut out, op)
+    }
+    if order.len() > 0 { out.push("}") }
+    out.push("}")
+    let schemas = document.registry.components_json()
+    if schemas != "{}" {
+        out.push(",\"components\":{\"schemas\":$schemas}")
+    }
+    out.push("}")
+    out
+}
+
+/// Fails when two operations share a route or an id.
+priv fn Document.check_unique(document: Document) fails { DocumentError } {
+    let routes: Set<str> = Set.new()
+    let ids: Set<str> = Set.new()
+    for op in document.operations {
+        if !routes.insert("${op.method} ${op.path}") {
+            fail DocumentError.DuplicateOperation {
+                method: op.method.clone(),
+                path: op.path.clone(),
+            }
+        }
+        if !op.id.is_empty() && !ids.insert(op.id.clone()) {
+            fail DocumentError.DuplicateOperationId { id: op.id.clone() }
+        }
+    }
+}
+
+/// Appends the `info` object.
+priv fn push_info(mut out: str, info: Info) {
+    out.push("{\"title\":")
+    out.push(std.json.encode(info.title))
+    out.push(",\"version\":")
+    out.push(std.json.encode(info.version))
+    if !info.description.is_empty() {
+        out.push(",\"description\":")
+        out.push(std.json.encode(info.description))
+    }
+    out.push("}")
+}
+
+/// Appends `"get":{...}` for one operation.
+priv fn push_operation(mut out: str, op: Operation) {
+    out.push("\"${op.method}\":{")
+    if !op.tags.is_empty() {
+        out.push("\"tags\":")
+        out.push(std.json.encode(op.tags))
+        out.push(",")
+    }
+    if !op.summary.is_empty() {
+        out.push("\"summary\":")
+        out.push(std.json.encode(op.summary))
+        out.push(",")
+    }
+    if !op.id.is_empty() {
+        out.push("\"operationId\":")
+        out.push(std.json.encode(op.id))
+        out.push(",")
+    }
+    if !op.parameters.is_empty() {
+        out.push("\"parameters\":[")
+        for i in 0..op.parameters.len() {
+            if i > 0 { out.push(",") }
+            out.push(op.parameters[i])
+        }
+        out.push("],")
+    }
+    if op.request is .Some(body) {
+        out.push("\"requestBody\":{")
+        push_content(mut out, body)
+        out.push(",\"required\":true},")
+    }
+    out.push("\"responses\":{\"${op.status}\":")
+    out.push("{\"description\":\"Successful Response\"")
+    if op.response is .Some(content) {
+        out.push(",")
+        push_content(mut out, content)
+    }
+    out.push("}")
+    if op.fallible {
+        out.push(",\"default\":{\"description\":")
+        out.push("\"Error (RFC 7807 problem details)\",")
+        push_content(mut out, Content {
+            media_type: "application/problem+json",
+            schema: hematite.validation.schema_ref(PROBLEM),
+        })
+        out.push("}")
+    }
+    out.push("}}")
+}
+
+/// Appends `"content":{...}` for one media type.
+priv fn push_content(mut out: str, content: Content) {
+    out.push("\"content\":{\"${content.media_type}\":{\"schema\":")
+    out.push(content.schema)
+    out.push("}}")
+}

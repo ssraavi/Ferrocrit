@@ -1,0 +1,208 @@
+/// Times the framework's hot paths without a network.
+///
+/// Prints one `name<TAB>nanoseconds` line per benchmark: the median of
+/// [[SAMPLES]] samples, each at least [[SAMPLE_NS]] long.
+namespace bench.micro
+
+/// Samples per benchmark, after one warm-up.
+priv const SAMPLES: u64 = 50
+
+/// Shortest duration of a sample: 40 ms.
+priv const SAMPLE_NS: u64 = 40_000_000
+
+/// Shortest warm-up: 1 s.
+priv const WARM_UP_NS: u64 = 1_000_000_000
+
+/// Runs `body` in a loop.
+///
+/// Args:
+///     count: Number of calls.
+///     body: The work; its result keeps the optimizer from removing it.
+///
+/// Returns:
+///     Elapsed nanoseconds.
+priv fn time_calls(count: u64, body: () -> u64) -> u64 {
+    let sink: u64 = 0
+    let start = std.perf.now_ns()
+    for _i in 0..count { sink = sink.wrapping_add(body()) }
+    let elapsed = std.perf.now_ns() - start
+    let _ = sink.black_box()
+    elapsed
+}
+
+/// Measures `body` and prints the median time of one call.
+///
+/// Args:
+///     name: Benchmark name, as in Criterion's output.
+///     body: The work to time.
+priv fn measure(name: str, body: () -> u64) needs { std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let count: u64 = 1
+    let warmed: u64 = 0
+    let last: u64 = 0
+    while warmed < WARM_UP_NS {
+        last = time_calls(count, body)
+        warmed += last
+        if last < SAMPLE_NS { count *= 2 }
+    }
+    let samples: Vec<f64> = []
+    for _i in 0..SAMPLES {
+        samples.push(time_calls(count, body).to_f64() / count.to_f64())
+    }
+    samples.sort_by { a, b => if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    } }
+    let median = samples[SAMPLES / 2]
+    std.sys.Stdio.write_out("$name\t$median\n")?
+}
+
+/// Hides from the optimizer which input is read, so that no part of the
+/// work can move out of the timing loop.
+///
+/// Args:
+///     inputs: The candidates; only the first is used.
+///
+/// Returns:
+///     The first input.
+@inline(never)
+priv fn opaque<T>(inputs: [T]) -> view T from { inputs } {
+    inputs[0u64.black_box()]
+}
+
+/// Times parsing and validation of an order.
+priv fn bench_validation() needs { std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad } {
+    let text = [order_json(true)]
+    let valid = [std.json.Value.parse(text[0])?]
+    let invalid = [std.json.Value.parse(order_json(false))?]
+    assert read_order(valid[0]) == LINES
+    assert read_order(invalid[0]) == LINES
+    assert parse_order(text[0]) == LINES
+    measure("validation/parse_value/valid", { => read_order(opaque(valid)) })?
+    measure("validation/parse_json/valid", { => parse_order(opaque(text)) })?
+    measure("validation/parse_value/invalid_20_errors", {
+        => read_order(opaque(invalid))
+    })?
+}
+
+/// Validates an order; returns its line count, or its error count.
+priv fn read_order(input: std.json.Value) -> u64 {
+    let ctx = hematite.validation.Context.for_json("")
+    match (try hematite.validation.parse_value<Order>(input, mut ctx)) {
+        .Ok(order) => order.lines.len(),
+        .Err(_) => ctx.error_count(),
+    }
+}
+
+/// Parses JSON text and validates the order in it.
+priv fn parse_order(text: str) -> u64 {
+    let input = std.json.Value.parse(text) ?? return 0
+    read_order(input)
+}
+
+/// Times whole requests: parse the bytes, route, handle.
+priv fn bench_requests() needs { http.App, std.sys.Stdio }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let router = http.compile_app()?
+    let ping = [request_text("GET /ping", "")]
+    let user = [request_text("GET /users/42", "")]
+    let item = [request_text("POST /items", BODY)]
+    assert answer(router, ping[0]) == 200
+    assert answer(router, user[0]) == 200
+    assert answer(router, item[0]) == 200
+    measure("routing/static", {
+        => answer(router, opaque(ping))
+    })?
+    measure("routing/path_param", {
+        => answer(router, opaque(user))
+    })?
+    measure("extract/json_validate_respond", {
+        => answer(router, opaque(item))
+    })?
+}
+
+/// Answers one request and returns its status.
+priv fn answer(router: http.Router, text: str) -> u64 needs { http.App } {
+    let rx = std.bytes.Bytes.with_capacity(text.len())
+    rx.push_str(text)
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        .Whole { req: wire } => {
+            let req = http.Request.from_wire(wire, move rx)
+            http.dispatch(router, mut req).status.to_u64()
+        }
+        _ => 0,
+    }
+}
+
+/// Times query construction, compilation and SQLite reads.
+priv fn bench_orm() needs { sql.Db, std.sys.Stdio }
+    fails { std.sys.IoError, sql.Error, hematite.orm.Error } {
+    seed()?
+    assert fetch_all() == 100
+    assert fetch_one() == 49
+    let sets = [build_query()]
+    measure("orm/queryset_build", { => build_query().plan().filters.len() })?
+    measure("orm/compile/sqlite", {
+        => compile_length(opaque(sets), .Sqlite)
+    })?
+    measure("orm/compile/postgres", {
+        => compile_length(opaque(sets), .Postgres)
+    })?
+    measure("orm/sqlite_fetch_100_rows", { => fetch_all() })?
+    measure("orm/get_by_pk", { => fetch_one() })?
+    measure("orm/get_by_pk/raw_sql_floor", { => fetch_one_raw() })?
+}
+
+/// Compiles a queryset and returns the length of its SQL.
+priv fn compile_length(
+    set: hematite.orm.QuerySet<Widget>,
+    dialect: sql.Dialect,
+) -> u64 {
+    let query = hematite.orm.compile_select(set.plan(), dialect) ?? return 0
+    query.text.len()
+}
+
+/// Fetches every widget and returns how many there are.
+priv fn fetch_all() -> u64 needs { sql.Db } {
+    let rows = hematite.orm.objects<Widget>().all() ?? return 0
+    rows.len()
+}
+
+/// Fetches one widget by key and returns its price.
+priv fn fetch_one() -> u64 needs { sql.Db } {
+    let by_id = hematite.orm.col("id").eq(LOOKUP_ID.black_box())
+    let row = hematite.orm.objects<Widget>().get(by_id) ?? return 0
+    row.price.to_u64()
+}
+
+/// Fetches the same widget with fixed SQL, to show the cost below the ORM.
+priv fn fetch_one_raw() -> u64 needs { sql.Db } {
+    let key = sql.int(LOOKUP_ID.black_box())
+    let rows = sql.query_as<Widget>(
+        "SELECT id, name, price, active FROM widgets WHERE id = ?",
+        [key],
+    ) ?? return 0
+    rows[0].price.to_u64()
+}
+
+/// Runs every benchmark.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            bench_validation()?
+            provide { Routes, hematite.core.Adapter } { bench_requests()? }
+            provide { sql.sqlite.Memory } { bench_orm()? }
+            0
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("a benchmark failed")
+                1
+            }
+        }
+    }
+}

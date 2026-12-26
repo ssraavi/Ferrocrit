@@ -1,0 +1,111 @@
+/// Compile-time implementation of `@derive(hematite.orm.Model)`.
+namespace hematite.orm
+
+/// Returns a refusal located at `field`.
+priv fn refused(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// Returns the named fields of the derive target.
+priv fn model_fields(s: std.meta.Schema) -> Vec<std.meta.Field>
+    fails { std.meta.Refused } {
+    match std.meta.def_info(s, s.target).shape {
+        .Struct { linear: false, fields } => {
+            if std.meta.is_positional(fields.view_of()) {
+                fail refused("", "Model needs named fields")
+            }
+            fields
+        }
+        _ => fail refused("", "Model can only be derived for a struct"),
+    }
+}
+
+/// Reads the column flags of a field.
+priv fn flags_of(f: std.meta.Field) -> u64 fails { std.meta.Refused } {
+    let key = std.meta.attr_bool(f.attrs, "primary_key")?
+    let auto = std.meta.attr_bool(f.attrs, "auto")?
+    let unique = std.meta.attr_bool(f.attrs, "unique")?
+    if auto && !key { fail refused(f.name, "auto needs primary_key") }
+    (if key { IS_PRIMARY_KEY } else { 0 })
+        | (if auto { IS_AUTO } else { 0 })
+        | (if unique { IS_UNIQUE } else { 0 })
+}
+
+/// Fails unless every ordering term names a field.
+priv fn check_ordering(ordering: str, fields: Vec<std.meta.Field>)
+    fails { std.meta.Refused } {
+    if ordering.is_empty() { return }
+    for part in ordering.split(",") {
+        let trimmed = part.trim()
+        let start: u64 = if trimmed.starts_with("-") { 1 } else { 0 }
+        let name: view str = trimmed[start..]
+        let known = false
+        for f in fields { if f.name == name { known = true } }
+        if !known { fail refused("", "unknown ordering column `$name`") }
+    }
+}
+
+/// Builds the five trait functions for a model.
+priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan
+    fails { std.meta.Refused } {
+    let fields = model_fields(s)?
+    let header = std.meta.def_attrs(s, s.target)
+    let table = std.meta.attr_str(header, "table", "")?
+    if table.is_empty() { fail refused("", "write @Model(table: ..)") }
+    let ordering = std.meta.attr_str(header, "ordering", "")?
+    check_ordering(ordering, fields)?
+    let define = std.meta.declared_use(s, "hematite.orm.column_def")?
+    let assign_fn = std.meta.declared_use(s, "hematite.orm.assign")?
+    let parse = std.meta.declared_use(s, "hematite.orm.parse_ordering")?
+    let b = std.meta.builder(s)
+    let row = std.meta.param(mut b, 0)
+    let columns: Vec<std.meta.Expr> = []
+    let values: Vec<std.meta.Expr> = []
+    let key = ""
+    for f in fields {
+        let name = f.name.clone()
+        let flags = flags_of(f)?
+        columns.push(quote { $define::<$(f.ty)>($name, $flags) })
+        if flags & IS_AUTO == 0 {
+            let value = std.meta.field_expr(mut b, row, f.name)
+            values.push(quote { $assign_fn::<$(f.ty)>($name, $value) })
+        }
+        if flags & IS_PRIMARY_KEY != 0 {
+            if !key.is_empty() {
+                fail refused(f.name, "a model has one primary key")
+            }
+            key = f.name.clone()
+        }
+    }
+    if key.is_empty() { fail refused("", "mark one field primary_key") }
+    std.meta.emit(b, [
+        impl_fn("table", quote { $table }),
+        impl_fn("key", quote { $key }),
+        impl_fn("columns", quote { [..$columns] }),
+        impl_fn("ordering", quote { $parse($ordering) }),
+        impl_fn("values", quote { [..$values] }),
+    ])
+}
+
+/// Wraps a function body for the generated impl.
+priv fn impl_fn(name: str, body: std.meta.Expr) -> std.meta.ImplFn {
+    std.meta.ImplFn { name: name.clone(), overflow: .Default, body }
+}
+
+/// Entry point named by `@deriver` on [[Model]].
+///
+/// Args:
+///     s: Reflection data of the type being derived.
+///
+/// Returns:
+///     The generated impl, or a refusal naming the offending field.
+@budget(max_steps: 4000000)
+pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_model(s)?
+    } catch {
+        std.meta.Refused { field, reason } => {
+            std.meta.DerivePlan.Refuse { field, reason }
+        }
+    }
+}

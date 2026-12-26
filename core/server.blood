@@ -1,0 +1,173 @@
+/// Runs an application on every core.
+///
+/// Siderite shares one listener between tokio's workers. Here each worker
+/// owns a listener on the same port and the kernel spreads connections.
+namespace hematite.core
+
+/// Largest accepted request body: 2 MiB, as in Siderite.
+pub const MAX_BODY: u64 = 2_097_152
+
+/// How often an idle worker checks whether the server is stopping.
+priv const STOP_POLL_MS: u64 = 200
+
+/// Why the server could not start or keep running.
+pub enum ServeError {
+    /// A socket operation failed.
+    Io(std.sys.IoError),
+    /// Two routes match the same requests.
+    Routes(http.RouteConflict),
+}
+
+/// Where and how to serve.
+@derive(Copy)
+pub struct ServeConfig {
+    /// IPv4 address in host byte order.
+    pub addr: u32 = http.LOOPBACK,
+    pub port: u16 = 8000,
+    /// Worker count; 0 starts one per core.
+    pub workers: u64 = 0,
+}
+
+/// Serves the provided application until SIGINT or SIGTERM.
+///
+/// Requests in flight get five seconds to finish. When one worker fails,
+/// the others stop too.
+///
+/// Args:
+///     config: Address, port and worker count.
+///
+/// Returns:
+///     Nothing after a clean stop; fails with the first worker's error.
+pub fn serve(config: ServeConfig)
+    needs {
+        http.App,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Signals,
+        std.tasks.Tasks,
+    }
+    fails { ServeError } {
+    let workers = if config.workers == 0 {
+        std.tasks.Tasks.width()
+    } else {
+        config.workers
+    }
+    // Opened before any thread starts: threads inherit the blocked signals,
+    // and a signal reaching one that has not blocked it ends the process.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        problem => fail ServeError.Io(problem),
+    }
+    defer signals.close() ?? ()
+    let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    run_group(config, workers, workers, signals, stopping)?
+}
+
+/// Runs `remaining` workers: one here and the others in forked tasks.
+priv fn run_group(
+    config: ServeConfig,
+    workers: u64,
+    remaining: u64,
+    signals: std.sys.SignalWatcher,
+    stopping: std.sync.Atomic<bool>,
+)
+    needs {
+        http.App,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Signals,
+        std.tasks.Tasks,
+    }
+    fails { ServeError } {
+    if remaining <= 1 {
+        return run_primary(config, workers, signals, stopping)?
+    }
+    scope {
+        let task = fork { run_worker(config, workers, stopping)? }
+        let group = try run_group(
+            config,
+            workers,
+            remaining - 1,
+            signals,
+            stopping,
+        )
+        stopping.store(true, .Release)
+        let worker = std.tasks.Task.join(move task)
+        if group is .Err(problem) { fail problem }
+        if worker is .Err(problem) { fail problem }
+    }
+}
+
+/// Returns the options of every worker.
+priv fn options() -> http.ServeOptions {
+    http.ServeOptions {
+        config: http.Config { max_body: MAX_BODY },
+        tick_ms: .Some(STOP_POLL_MS),
+    }
+}
+
+/// Opens a listener, shared with other workers when there are several.
+priv fn open_listener(config: ServeConfig, workers: u64) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if workers > 1 {
+        http.listen_reuseport_on(config.addr, config.port)?
+    } else {
+        http.listen_on(config.addr, config.port)?
+    }
+}
+
+/// Serves until a signal arrives or `stopping` is set.
+priv fn run_primary(
+    config: ServeConfig,
+    workers: u64,
+    signals: std.sys.SignalWatcher,
+    stopping: std.sync.Atomic<bool>,
+)
+    needs {
+        http.App,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Signals,
+    }
+    fails { ServeError } {
+    try {
+        let listener = open_listener(config, workers)?
+        defer std.sys.Net.close(move listener) ?? ()
+        http.serve_on_signals(listener, signals, options(), { _ =>
+            if stopping.load(.Acquire) { .Stop } else { .Continue }
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            fail ServeError.Io(std.sys.IoError { path, kind })
+        }
+        problem => fail ServeError.Routes(problem),
+    }
+}
+
+/// Serves until `stopping` is set, and sets it when serving fails.
+priv fn run_worker(
+    config: ServeConfig,
+    workers: u64,
+    stopping: std.sync.Atomic<bool>,
+)
+    needs { http.App, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { ServeError } {
+    try {
+        let listener = open_listener(config, workers)?
+        defer std.sys.Net.close(move listener) ?? ()
+        http.serve_on(listener, options(), { _ =>
+            if stopping.load(.Acquire) { .Stop } else { .Continue }
+        })?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            stopping.store(true, .Release)
+            fail ServeError.Io(std.sys.IoError { path, kind })
+        }
+        problem => {
+            stopping.store(true, .Release)
+            fail ServeError.Routes(problem)
+        }
+    }
+}

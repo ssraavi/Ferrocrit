@@ -1,0 +1,231 @@
+/// JSON Schema generation shared by validation and OpenAPI.
+namespace hematite.validation
+
+/// Prefix of references into an OpenAPI document's components.
+priv const REF_PREFIX: str = "#/components/schemas/"
+
+/// Named schemas collected while describing an API.
+///
+/// Each named model is defined once and referenced everywhere else, which
+/// also ends the recursion of self-referential models.
+pub struct SchemaRegistry {
+    priv names: Vec<str>,
+    priv definitions: Vec<str>,
+}
+
+/// Creates an empty registry.
+pub fn SchemaRegistry.new() -> SchemaRegistry {
+    SchemaRegistry { names: [], definitions: [] }
+}
+
+/// Reserves `name` for a definition.
+///
+/// Args:
+///     registry: The registry to update.
+///     name: Component name.
+///
+/// Returns:
+///     Whether the caller must define it; `false` when already known.
+pub fn SchemaRegistry.begin(mut registry: SchemaRegistry, name: str) -> bool {
+    if registry.names.contains(name) { return false }
+    registry.names.push(name.clone())
+    registry.definitions.push("{}")
+    true
+}
+
+/// Stores the definition of a name reserved with [[SchemaRegistry.begin]].
+///
+/// Args:
+///     registry: The registry to update.
+///     name: Component name.
+///     definition: JSON Schema text.
+pub fn SchemaRegistry.define(
+    mut registry: SchemaRegistry,
+    name: str,
+    move definition: str,
+) {
+    for i in 0..registry.names.len() {
+        if registry.names[i] == name {
+            registry.definitions[i] = move definition
+            return
+        }
+    }
+}
+
+/// Writes every definition as one JSON object, ordered by name.
+///
+/// Args:
+///     registry: The registry to read.
+///
+/// Returns:
+///     The value of `components.schemas`.
+pub fn SchemaRegistry.components_json(registry: SchemaRegistry) -> str {
+    let order: Vec<u64> = []
+    for i in 0..registry.names.len() { order.push(i) }
+    order.sort_by { a, b => registry.names[a].cmp(registry.names[b]) }
+    let out = "{"
+    for i in 0..order.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(registry.names[order[i]]))
+        out.push(":")
+        out.push(registry.definitions[order[i]])
+    }
+    out.push("}")
+    out
+}
+
+/// Returns a `$ref` to the component `name`.
+pub fn schema_ref(name: str) -> str {
+    "{\"$$ref\":\"$REF_PREFIX$name\"}"
+}
+
+/// One property of an object schema.
+@derive(Eq, Show)
+pub struct Property {
+    /// Key the client sends.
+    pub name: str,
+    /// JSON Schema text.
+    pub schema: str,
+    /// Whether the key must be present.
+    pub required: bool,
+}
+
+/// The object schema being built for a derived model.
+pub struct ObjectShape {
+    pub properties: Vec<Property>,
+}
+
+/// Creates a shape without properties.
+pub fn ObjectShape.new() -> ObjectShape { ObjectShape { properties: [] } }
+
+/// Adds the property of one model field.
+///
+/// Args:
+///     shape: The shape to extend.
+///     registry: Receives the schemas of nested models.
+///     spec: The field's key and constraints.
+///     doc: The field's doc comment.
+pub fn describe_field<T: Validate>(
+    mut shape: ObjectShape,
+    mut registry: SchemaRegistry,
+    spec: FieldSpec,
+    doc: str,
+) {
+    let schema = Validate.schema<T>(mut registry)
+    shape.properties.push(Property {
+        name: spec.input_name(),
+        schema: annotate(schema, spec, doc),
+        required: spec.required,
+    })
+}
+
+/// Registers a model once and returns a reference to it.
+///
+/// Args:
+///     registry: Receives the definition.
+///     name: Component name.
+///     config: The model's settings.
+///     doc: The model's doc comment.
+///
+/// Returns:
+///     A `$ref` to the component.
+pub fn model_schema<T: Validate>(
+    mut registry: SchemaRegistry,
+    name: str,
+    config: ModelConfig,
+    doc: str,
+) -> str from {} {
+    if registry.begin(name) {
+        let shape = ObjectShape.new()
+        Validate.describe<T>(mut shape, mut registry)
+        registry.define(name, shape.to_json(config, doc))
+    }
+    schema_ref(name)
+}
+
+/// Returns the JSON Schema of an object with these properties.
+///
+/// Args:
+///     shape: The collected properties.
+///     config: Model settings; `extra_forbid` closes the object.
+///     doc: The model's doc comment.
+///
+/// Returns:
+///     JSON Schema text.
+pub fn ObjectShape.to_json(
+    shape: ObjectShape,
+    config: ModelConfig,
+    doc: str,
+) -> str {
+    let out = "{\"type\":\"object\""
+    if !doc.is_empty() {
+        out.push(",\"description\":")
+        out.push(std.json.encode(doc))
+    }
+    out.push(",\"properties\":{")
+    let required = ""
+    for i in 0..shape.properties.len() {
+        let property = shape.properties[i]
+        if i > 0 { out.push(",") }
+        let key = std.json.encode(property.name)
+        out.push(key)
+        out.push(":")
+        out.push(property.schema)
+        if property.required {
+            if !required.is_empty() { required.push(",") }
+            required.push(key)
+        }
+    }
+    out.push("}")
+    if !required.is_empty() { out.push(",\"required\":[$required]") }
+    if config.extra_forbid { out.push(",\"additionalProperties\":false") }
+    out.push("}")
+    out
+}
+
+/// Adds a field's constraints and description to its type's schema.
+priv fn annotate(schema: str, spec: FieldSpec, doc: str) -> str {
+    let extra = ""
+    let is_list = schema.contains("\"type\":\"array\"")
+    if spec.has(HAS_MIN_LENGTH) {
+        push_number(
+            mut extra,
+            if is_list { "minItems" } else { "minLength" },
+            spec.min_length.to_i64(),
+        )
+    }
+    if spec.has(HAS_MAX_LENGTH) {
+        push_number(
+            mut extra,
+            if is_list { "maxItems" } else { "maxLength" },
+            spec.max_length.to_i64(),
+        )
+    }
+    if spec.has(HAS_GT) {
+        push_number(mut extra, "exclusiveMinimum", spec.gt)
+    }
+    if spec.has(HAS_GE) { push_number(mut extra, "minimum", spec.ge) }
+    if spec.has(HAS_LT) {
+        push_number(mut extra, "exclusiveMaximum", spec.lt)
+    }
+    if spec.has(HAS_LE) { push_number(mut extra, "maximum", spec.le) }
+    if spec.has(HAS_MULTIPLE_OF) {
+        push_number(mut extra, "multipleOf", spec.multiple_of)
+    }
+    if spec.has(IS_EMAIL) { extra.push(",\"format\":\"email\"") }
+    if !doc.is_empty() {
+        extra.push(",\"description\":")
+        extra.push(std.json.encode(doc))
+    }
+    if extra.is_empty() { return schema.clone() }
+    let out = ""
+    out.push(schema[0..schema.len() - 1])
+    out.push(extra)
+    out.push("}")
+    out
+}
+
+/// Appends `,"key":value` to `out`.
+priv fn push_number(mut out: str, key: str, value: i64) {
+    out.push(",\"$key\":$value")
+}

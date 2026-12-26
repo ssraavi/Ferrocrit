@@ -1,0 +1,121 @@
+/// State carried through one validation run.
+namespace hematite.validation
+
+/// Input transforms and strictness of one model.
+///
+/// Settings apply only to the model that declares them. Nested models use
+/// their own.
+@derive(Copy, Eq, Show)
+pub struct ModelConfig {
+    /// Refuse lax coercion such as `"1"` for an integer.
+    pub strict: bool = false,
+    /// Report unknown keys as `extra_forbidden`.
+    pub extra_forbid: bool = false,
+    /// Trim surrounding whitespace from string fields.
+    pub str_strip_whitespace: bool = false,
+    /// Lower-case string fields.
+    pub str_to_lower: bool = false,
+    /// Upper-case string fields.
+    pub str_to_upper: bool = false,
+}
+
+/// Collects errors and tracks the current location.
+pub struct Context {
+    priv errors: Vec<FieldError>,
+    priv path: Vec<LocationItem>,
+    priv text_input: bool,
+    priv config: ModelConfig,
+}
+
+/// Creates a context for a JSON value.
+///
+/// Args:
+///     root: First location segment, such as `"body"`; empty for none.
+///
+/// Returns:
+///     A context with no errors.
+pub fn Context.for_json(root: str) -> Context { context_at(root, false) }
+
+/// Creates a context for text input: query strings, forms and paths.
+///
+/// Text input always allows string-to-scalar coercion, even in strict mode.
+///
+/// Args:
+///     root: First location segment, such as `"query"`; empty for none.
+///
+/// Returns:
+///     A context with no errors.
+pub fn Context.for_text(root: str) -> Context { context_at(root, true) }
+
+/// Builds a context whose path starts at `root`.
+priv fn context_at(root: str, text_input: bool) -> Context {
+    let path: Vec<LocationItem> = []
+    if !root.is_empty() { path.push(.Key(root.clone())) }
+    Context { errors: [], path, text_input, config: ModelConfig {} }
+}
+
+/// Records an error at the current location.
+///
+/// Args:
+///     ctx: The validation run.
+///     code: Stable machine-readable error code.
+///     message: Human-readable explanation.
+@cold
+pub fn Context.error(mut ctx: Context, code: str, message: str) {
+    ctx.errors.push(FieldError {
+        location: ctx.path.clone(),
+        code: code.clone(),
+        message: message.clone(),
+    })
+}
+
+/// Returns the number of errors recorded so far.
+pub fn Context.error_count(ctx: Context) -> u64 { ctx.errors.len() }
+
+/// Returns whether no error has been recorded.
+pub fn Context.is_valid(ctx: Context) -> bool { ctx.errors.is_empty() }
+
+/// Borrows the errors recorded so far.
+pub fn Context.errors(ctx: Context) -> [FieldError] from { ctx } {
+    ctx.errors.view_of()
+}
+
+/// Returns the settings of the model being read.
+pub fn Context.config(ctx: Context) -> ModelConfig { ctx.config }
+
+/// Returns whether the input came from a query string, form or path.
+pub fn Context.is_text(ctx: Context) -> bool { ctx.text_input }
+
+/// Returns whether a string may stand in for a number or boolean.
+pub fn Context.allows_text_coercion(ctx: Context) -> bool {
+    ctx.text_input || !ctx.config.strict
+}
+
+/// Returns whether a JSON value must already have the target type.
+pub fn Context.is_strict(ctx: Context) -> bool { ctx.config.strict }
+
+/// Installs `config` for a nested model.
+///
+/// Args:
+///     ctx: The validation run.
+///     config: Settings of the model being entered.
+///
+/// Returns:
+///     The previous settings, to restore on leaving the model.
+pub fn Context.swap_config(mut ctx: Context, config: ModelConfig)
+    -> ModelConfig {
+    let previous = ctx.config
+    ctx.config = config
+    previous
+}
+
+/// Enters a location segment; pair with [[Context.leave]].
+pub fn Context.enter(mut ctx: Context, move item: LocationItem) {
+    ctx.path.push(move item)
+}
+
+/// Leaves the location segment entered last.
+pub fn Context.leave(mut ctx: Context) {
+    let depth = ctx.path.len()
+    if depth > 0 { ctx.path.truncate(depth - 1) }
+}

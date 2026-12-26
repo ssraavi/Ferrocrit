@@ -1,0 +1,60 @@
+/// Requests answered in memory, without a socket.
+namespace examples.hello_world
+
+/// Sends a JSON body to `/echo`.
+priv fn post(body: str) -> http.Response needs { http.App } {
+    http.call(.Post, "/echo", "Content-Type: application/json\r\n", body)
+}
+
+/// Returns a response's body as text.
+priv fn body_of(response: http.Response) -> str {
+    std.bytes.to_str(response.body.as_bytes()) ?? ""
+}
+
+test "routes extract and answer" {
+    provide { Hello, hematite.core.Adapter } {
+        assert body_of(http.call(.Get, "/")) == "Hello, hematite!"
+        assert body_of(http.call(.Get, "/hello/a%20b")) == "Hello, a b!"
+        assert body_of(http.call(.Get, "/hello/caf%C3%A9?shout=1"))
+            == "HELLO, CAFÉ!"
+        let echoed = post(r#"{"message":"hi","ignored":1}"#)
+        assert echoed.status == 200
+        assert body_of(echoed) == r#"{"message":"hi"}"#
+    }
+}
+
+test "problems name the location and code" {
+    provide { Hello, hematite.core.Adapter } {
+        let invalid = post(r#"{"message":5}"#)
+        assert invalid.status == 422
+        assert invalid.content_type == hematite.core.PROBLEM_JSON
+        assert body_of(invalid).contains(
+            r#""errors":[{"location":["body","message"],"code":"string_type","message":"expected a string, got number"}]"#,
+        )
+        assert body_of(post("{")).contains("json_invalid")
+        let query = http.call(.Get, "/hello/x?shout=maybe")
+        assert body_of(query).contains("bool_parsing")
+        assert http.call(.Post, "/echo", "", "{}").status == 415
+    }
+}
+
+test "unmatched requests answer 404 and 405" {
+    provide { Hello, hematite.core.Adapter } {
+        let missing = http.call(.Get, "/nope")
+        assert missing.status == 404
+        assert missing.content_type == hematite.core.PROBLEM_JSON
+        let wrong = http.call(.Delete, "/echo")
+        assert wrong.status == 405
+        assert wrong.header("Allow") is .Some(allow) && allow == "POST"
+    }
+}
+
+test "documentation routes serve the document" {
+    provide { Hello, hematite.core.Adapter } {
+        let served = body_of(http.call(.Get, "/openapi.json"))
+        assert served == hematite.core.openapi_json()?
+        assert served.contains("\"operationId\":\"hello\"")
+        assert http.call(.Get, "/docs").status == 200
+        assert http.call(.Get, "/redoc").status == 200
+    }
+}

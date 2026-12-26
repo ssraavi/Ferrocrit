@@ -1,0 +1,142 @@
+/// The [[Model]] trait: how a struct maps to a table.
+namespace hematite.orm
+
+/// Settings of `@derive(hematite.orm.Model)`.
+///
+/// `table` and `ordering` go on the struct; the others go on fields.
+pub struct ModelAttrs {
+    /// Table name.
+    pub table: str = "",
+    /// Comma-separated default ordering; `-` sorts descending.
+    pub ordering: str = "",
+    /// Marks the primary key; exactly one field needs it.
+    pub primary_key: bool = false,
+    /// Lets the database generate the primary key.
+    pub auto: bool = false,
+    /// Adds a `UNIQUE` constraint.
+    pub unique: bool = false,
+}
+
+/// Bits of [[ColumnDef]]`.flags`.
+pub const IS_PRIMARY_KEY: u64 = 1
+pub const IS_AUTO: u64 = 2
+pub const IS_UNIQUE: u64 = 4
+
+/// The storage class of a column.
+@derive(Copy, Eq, Show)
+pub enum ColumnKind { Integer, Real, Boolean, Text, Bytes }
+
+/// One column of a model's table.
+@derive(Eq, Show)
+pub struct ColumnDef {
+    pub name: str,
+    pub kind: ColumnKind,
+    pub nullable: bool,
+    /// Union of the `IS_` bits.
+    pub flags: u64,
+}
+
+/// A Rust-style scalar with a column type.
+pub trait ColumnType {
+    fn kind() -> ColumnKind
+    fn nullable() -> bool
+}
+
+impl ColumnType for i32 {
+    fn kind() -> ColumnKind { .Integer }
+    fn nullable() -> bool { false }
+}
+
+impl ColumnType for i64 {
+    fn kind() -> ColumnKind { .Integer }
+    fn nullable() -> bool { false }
+}
+
+impl ColumnType for f64 {
+    fn kind() -> ColumnKind { .Real }
+    fn nullable() -> bool { false }
+}
+
+impl ColumnType for bool {
+    fn kind() -> ColumnKind { .Boolean }
+    fn nullable() -> bool { false }
+}
+
+impl ColumnType for str {
+    fn kind() -> ColumnKind { .Text }
+    fn nullable() -> bool { false }
+}
+
+impl ColumnType for Vec<u8> {
+    fn kind() -> ColumnKind { .Bytes }
+    fn nullable() -> bool { false }
+}
+
+impl<T: ColumnType> ColumnType for Option<T> {
+    fn kind() -> ColumnKind { ColumnType.kind<T>() }
+    fn nullable() -> bool { true }
+}
+
+/// A struct stored as rows of one table.
+///
+/// Derive it next to `sql.Row`, which decodes the rows.
+@deriver(
+    hematite.orm.derive_model,
+    attrs: hematite.orm.ModelAttrs,
+    uses: [
+        hematite.orm.assign,
+        hematite.orm.column_def,
+        hematite.orm.parse_ordering,
+    ],
+)
+pub trait Model {
+    /// Table name.
+    fn table() -> str
+    /// Primary-key column.
+    fn key() -> str
+    /// Columns in field order.
+    fn columns() -> Vec<ColumnDef>
+    /// Ordering used until a queryset sets another.
+    fn ordering() -> Vec<Order>
+    /// Values to insert: every column that the database does not generate.
+    fn values(row: Self) -> Vec<Assignment>
+}
+
+/// Describes a column of type `T`.
+///
+/// Args:
+///     name: Column name.
+///     flags: Union of the `IS_` bits.
+///
+/// Returns:
+///     The definition.
+pub fn column_def<T: ColumnType>(name: str, flags: u64) -> ColumnDef from {} {
+    ColumnDef {
+        name: name.clone(),
+        kind: ColumnType.kind<T>(),
+        nullable: ColumnType.nullable<T>(),
+        flags,
+    }
+}
+
+/// Parses an ordering such as `"-created,id"`.
+///
+/// Args:
+///     text: Comma-separated columns; `-` sorts descending.
+///
+/// Returns:
+///     The ordering terms; none for empty text.
+pub fn parse_ordering(text: str) -> Vec<Order> {
+    let out: Vec<Order> = []
+    if text.is_empty() { return out }
+    for part in text.split(",") {
+        let name = part.trim()
+        if name.starts_with("-") {
+            let column = std.text.trim(name[1..])
+            out.push(col(column).desc())
+        } else {
+            out.push(col(name).asc())
+        }
+    }
+    out
+}

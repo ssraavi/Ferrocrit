@@ -1,0 +1,155 @@
+/// Models and requests shared by the in-process benchmarks.
+///
+/// Each one copies its counterpart in `siderite-bench`, so the two
+/// frameworks do the same work.
+namespace bench.micro
+
+/// Line item nested inside [[Order]].
+@derive(hematite.validation.Validate)
+struct Line {
+    @hematite.validation.Validate(min_length: 1, max_length: 64)
+    sku: str,
+    @hematite.validation.Validate(ge: 1, le: 1000)
+    quantity: i64,
+    note: Option<str>,
+}
+
+/// An order with string, numeric, optional and nested list fields.
+@derive(hematite.validation.Validate)
+struct Order {
+    @hematite.validation.Validate(min_length: 1, max_length: 100)
+    customerName: str,
+    @hematite.validation.Validate(ge: 0, le: 1000000)
+    totalCents: i64,
+    coupon: Option<str>,
+    tags: Vec<str>,
+    lines: Vec<Line>,
+}
+
+/// Lines per order in every workload.
+const LINES: u64 = 20
+
+/// Returns the JSON of an order.
+///
+/// Args:
+///     valid: Whether every line satisfies its quantity rule.
+///
+/// Returns:
+///     Compact JSON text.
+fn order_json(valid: bool) -> str {
+    let out = r#"{"customerName":"Ada Lovelace","totalCents":12345,"coupon":null,"tags":["priority","gift","eu"],"lines":["#
+    for i in 0..LINES {
+        if i > 0 { out.push(",") }
+        let quantity: u64 = if valid { i + 1 } else { 0 }
+        let note = if i % 2 == 0 { "\"note-$i\"" } else { "null" }
+        out.push("{\"sku\":\"sku-$i\",\"quantity\":$quantity,\"note\":$note}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Request and response model of the extraction benchmark.
+@derive(hematite.validation.Validate, std.Json)
+struct Item {
+    @hematite.validation.Validate(min_length: 1, max_length: 100)
+    name: str,
+    @hematite.validation.Validate(ge: 0, le: 1000)
+    quantity: i64,
+    tags: Vec<str>,
+    active: bool,
+}
+
+/// Body posted by the extraction benchmark.
+const BODY: str = r#"{"name":"widget","quantity":25,"tags":["a","b","c","d"],"active":true}"#
+
+/// The routes of the routing and extraction benchmarks.
+layer Routes: hematite.core.App {
+    fn info() -> hematite.openapi.Info {
+        hematite.openapi.Info { title: "Benchmark" }
+    }
+
+    fn routes(mut api: hematite.core.Api) {
+        let ping = api.route(.Get, "/ping", "ping").returns_text(200)
+        api.add(move ping)
+        let user = api.route(.Get, "/users/{id}", "user")
+            .path<u32>("id")
+            .returns_text(200)
+        api.add(move user)
+        let items = api.route(.Post, "/items", "items")
+            .body<Item>()
+            .returns_json<Item>(200)
+        api.add(move items)
+    }
+
+    fn handle(mut req: http.Request, route: u32) -> http.Response
+        fails { hematite.core.ApiError } {
+        match route {
+            0 => hematite.core.text(200, "pong")
+            1 => {
+                let id = hematite.core.path<u32>(req, 0)?
+                hematite.core.text(200, "$id")
+            }
+            _ => {
+                let item = hematite.core.json_body<Item>(req)?
+                hematite.core.json(200, item)
+            }
+        }
+    }
+}
+
+/// Returns the bytes of a request as a client sends them.
+///
+/// Args:
+///     head: Request line, such as `"GET /ping"`.
+///     body: JSON body; empty for none.
+///
+/// Returns:
+///     HTTP/1.1 request text.
+fn request_text(head: str, body: str) -> str {
+    let out = "$head HTTP/1.1\r\nHost: localhost\r\n"
+    if !body.is_empty() {
+        out.push("Content-Type: application/json\r\n")
+        out.push("Content-Length: ${body.len()}\r\n")
+    }
+    out.push("\r\n")
+    out.push(body)
+    out
+}
+
+/// Row type of the ORM benchmarks.
+@derive(hematite.orm.Model, sql.Row)
+@hematite.orm.Model(table: "widgets", ordering: "id")
+struct Widget {
+    @hematite.orm.Model(primary_key: true, auto: true)
+    id: i64 = 0,
+    name: str,
+    price: i64,
+    active: bool,
+}
+
+/// Rows in the ORM benchmark table.
+const ROWS: i64 = 100
+
+/// Key fetched by the lookup benchmarks.
+const LOOKUP_ID: i64 = 50
+
+/// Creates and fills the benchmark table.
+fn seed() needs { sql.Db } fails { hematite.orm.Error, sql.Error } {
+    sql.exec_script(hematite.orm.create_table<Widget>(.Sqlite))?
+    for i in 0..ROWS {
+        let _ = hematite.orm.objects<Widget>().create(Widget {
+            name: "widget-$i",
+            price: i,
+            active: true,
+        })?
+    }
+}
+
+/// Builds the queryset of the construction and compilation benchmarks.
+fn build_query() -> hematite.orm.QuerySet<Widget> {
+    hematite.orm.objects<Widget>()
+        .filter(hematite.orm.col("active").eq(true))
+        .filter(hematite.orm.col("price").gt(10i64))
+        .order_by([hematite.orm.col("price").desc()])
+        .limit(50)
+}
