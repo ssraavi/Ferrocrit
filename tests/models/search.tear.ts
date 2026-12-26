@@ -1,6 +1,6 @@
 /** Lookups and pages return exactly the notes they describe. */
 import {
-  assert, expect, g, generated, host, knownBug, test, type Choice,
+  assert, expect, g, generated, host, test, type Choice,
 } from "@anomaly/tear/mbt";
 import { Server, type Note, type Reply } from "./server";
 
@@ -23,11 +23,6 @@ const MATCHES: Record<Lookup, (title: string, needle: string) => boolean> = {
   starts: (title, needle) => title.startsWith(needle),
   ends: (title, needle) => title.endsWith(needle),
 };
-
-/** Whether a page bound exceeds what SQLite can hold. */
-function tooLarge(bound: string | null): boolean {
-  return bound !== null && BigInt(bound) >= 2n ** 63n;
-}
 
 function target(find: Find): string {
   const query = new URLSearchParams({ lookup: find.lookup });
@@ -87,9 +82,6 @@ export default test<Act, Record<string, never>, { app: typeof app }>({
       assert([201, 409].includes(status), "create-status", `got ${status}`);
       return;
     }
-    if (status === 500 && [act.limit, act.offset].some(tooLarge)) {
-      knownBug("page-above-i64");
-    }
     expect(status, "find-status").toEqual(200);
     const { needle } = act;
     const matching = (w.snapshots.app?.notes ?? []).filter(
@@ -100,14 +92,6 @@ export default test<Act, Record<string, never>, { app: typeof app }>({
     const expected = {
       list: page, count: page.length, first: page[0] ?? null,
     }[act.op];
-    if (JSON.stringify(json) === JSON.stringify(expected)) return;
-    if (act.op === "first" && act.limit === "0") {
-      knownBug("first-ignores-limit-zero");
-    }
-    const texts = [needle ?? "", ...matching.map((note) => note.title)];
-    if (act.lookup === "icontains" && texts.some((t) => t.includes("\0"))) {
-      knownBug("icontains-stops-at-nul");
-    }
     expect(json, `${act.op}-result`).toEqual(expected);
   },
 });

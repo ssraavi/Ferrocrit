@@ -1,7 +1,7 @@
 /// Renders plans as parameterized SQL.
 ///
 /// The text matches the compiler of `siderite-backends` for the operations
-/// both support, so a query keeps its plan cache entry across the port.
+/// both support, except for some text lookups on SQLite.
 namespace hematite.orm
 
 /// SQL text and the parameters its placeholders bind, in order.
@@ -180,8 +180,8 @@ priv fn escape_like(text: str) -> str {
 
 /// Appends a text lookup.
 ///
-/// SQLite's `LIKE` ignores case, so its case-sensitive lookups use string
-/// functions instead.
+/// SQLite's `LIKE` ignores case and stops at a NUL character, so its lookups
+/// use string functions instead.
 priv fn Writer.text_lookup(
     mut w: Writer,
     left: Expr,
@@ -211,8 +211,6 @@ priv fn Writer.sqlite_lookup(
     lookup: Lookup,
     needle: str,
 ) fails { sql.Error } {
-    let length: u64 = 0
-    for _c in needle.chars() { length += 1 }
     match lookup {
         .Contains => {
             w.text.push("(instr(")
@@ -222,25 +220,27 @@ priv fn Writer.sqlite_lookup(
             w.text.push(") > 0)")
         }
         .IContains => {
-            w.text.push("(LOWER(")
+            w.text.push("(instr(LOWER(")
             w.expr(left)?
-            w.text.push(") LIKE LOWER(")
-            w.bind(.Text("%${escape_like(needle)}%"))
-            w.text.push(") ESCAPE '\\')")
+            w.text.push("), LOWER(")
+            w.bind(.Text(needle.clone()))
+            w.text.push(")) > 0)")
         }
         .StartsWith | .EndsWith => {
             // `substr(x, -0)` would return the whole text.
-            if length == 0 {
+            if needle.is_empty() {
                 w.text.push("(1=1)")
                 return
             }
-            w.text.push("(substr(")
+            // On text, `substr` stops at a NUL; on bytes it does not.
+            let from = if lookup is .StartsWith { "1, " } else { "-" }
+            w.text.push("(substr(CAST(")
             w.expr(left)?
-            w.text.push(if lookup is .StartsWith { ", 1, " } else { ", -" })
-            w.text.push_u64(length)
-            w.text.push(") = ")
+            w.text.push(" AS BLOB), $from")
+            w.text.push_u64(needle.len())
+            w.text.push(") = CAST(")
             w.bind(.Text(needle.clone()))
-            w.text.push(")")
+            w.text.push(" AS BLOB))")
         }
     }
 }
@@ -250,6 +250,13 @@ priv fn Writer.filters(mut w: Writer, filters: [Expr]) fails { sql.Error } {
     if filters.len() == 0 { return }
     w.text.push(" WHERE ")
     w.joined(filters, " AND ", "")?
+}
+
+/// Appends a row count, capped at the largest that databases accept.
+///
+/// No table holds that many rows, so the cap never changes a result.
+priv fn Writer.row_count(mut w: Writer, count: u64) {
+    w.text.push_u64(std.num.min(count, std.i64.MAX.to_u64()))
 }
 
 /// Appends a whole `SELECT`.
@@ -272,7 +279,7 @@ priv fn Writer.select(mut w: Writer, plan: Plan) fails { sql.Error } {
     match plan.limit {
         .Some(count) => {
             w.text.push(" LIMIT ")
-            w.text.push_u64(count)
+            w.row_count(count)
         }
         // SQLite has no `OFFSET` without a `LIMIT`.
         .None if plan.offset > 0 && w.dialect is .Sqlite => {
@@ -282,7 +289,7 @@ priv fn Writer.select(mut w: Writer, plan: Plan) fails { sql.Error } {
     }
     if plan.offset > 0 {
         w.text.push(" OFFSET ")
-        w.text.push_u64(plan.offset)
+        w.row_count(plan.offset)
     }
 }
 

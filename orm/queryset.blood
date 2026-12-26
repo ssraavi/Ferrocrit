@@ -118,10 +118,11 @@ pub fn QuerySet.all<M: Model>(set: QuerySet<M>) -> Vec<M> from {}
     }
 }
 
-/// Fetches the first row, or `.None`.
+/// Fetches the first row, or `.None`; a limit of 0 leaves no row.
 pub fn QuerySet.first<M: Model>(move set: QuerySet<M>)
     -> Option<M> from {} needs { Backend } fails { Error } {
-    let rows = set.limit(1).all()?
+    let cap = std.num.min(set.plan.limit ?? 1, 1)
+    let rows = set.limit(cap).all()?
     (try rows.pop()).ok()
 }
 

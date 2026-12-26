@@ -75,3 +75,28 @@ test "update and delete respect a limit" {
         assert objects<Widget>().count()? == 3
     }
 }
+
+test "a limit of zero leaves no first row" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, OverSql } {
+        seed(2)?
+        assert objects<Widget>().limit(0).first()? is .None
+        assert !objects<Widget>().limit(0).exists()?
+        assert objects<Widget>().limit(5).first()? is .Some(_)
+    }
+}
+
+/// Counts the widgets whose name contains `needle` in any case.
+priv fn count_named(needle: str) -> u64 needs { Backend } fails { Error } {
+    objects<Widget>().filter(col("name").icontains(needle)).count()?
+}
+
+test "icontains compares whole texts" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, OverSql } {
+        seed(2)?
+        assert count_named("WIDGET-1")? == 1
+        assert count_named("\0")? == 0
+        assert count_named("widget\0x")? == 0
+        assert count_named("%")? == 0
+        assert count_named("")? == 2
+    }
+}

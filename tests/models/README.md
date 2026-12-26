@@ -19,13 +19,3 @@ npm run test:tear -- --runs 100
 ```
 
 It needs [Bun](https://bun.sh). A failure prints a command that replays it.
-
-## Known bugs
-
-`search` skips these, and `--masks run` makes it fail on them:
-
-- `page-above-i64`: a limit or offset above 9,223,372,036,854,775,807 is
-  answered with 500.
-- `first-ignores-limit-zero`: `limit(0).first()` returns a row.
-- `icontains-stops-at-nul`: `icontains` ignores everything from a NUL
-  character on, so a needle that starts with one matches every row.

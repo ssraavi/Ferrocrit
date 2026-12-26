@@ -40,16 +40,17 @@ test "string lookups escape wildcards" {
         == r#"SELECT * FROM "posts" WHERE ("title" ILIKE $1 ESCAPE '\')"#
     assert query.params == [sql.Val.Text(r"%50\%\_off%")]
     assert lite(plan)?
-        == r#"SELECT * FROM "posts" WHERE (LOWER("title") LIKE LOWER(?) ESCAPE '\')"#
+        == r#"SELECT * FROM "posts" WHERE (instr(LOWER("title"), LOWER(?)) > 0)"#
+    assert compile_select(plan, .Sqlite)?.params == [sql.Val.Text("50%_off")]
 }
 
 test "sqlite case-sensitive lookups avoid like" {
     assert lite(posts().filter(col("title").contains("Rust")))?
         == r#"SELECT * FROM "posts" WHERE (instr("title", ?) > 0)"#
     assert lite(posts().filter(col("title").starts_with("Ab")))?
-        == r#"SELECT * FROM "posts" WHERE (substr("title", 1, 2) = ?)"#
+        == r#"SELECT * FROM "posts" WHERE (substr(CAST("title" AS BLOB), 1, 2) = CAST(? AS BLOB))"#
     assert lite(posts().filter(col("title").ends_with("é!")))?
-        == r#"SELECT * FROM "posts" WHERE (substr("title", -2) = ?)"#
+        == r#"SELECT * FROM "posts" WHERE (substr(CAST("title" AS BLOB), -3) = CAST(? AS BLOB))"#
     let prefix = posts().filter(col("title").starts_with("Ab"))
     assert compile_select(prefix, .Postgres)?.params
         == [sql.Val.Text("Ab%")]
@@ -88,6 +89,13 @@ test "ordering, pagination and sqlite offset" {
         == r#"SELECT * FROM "posts" ORDER BY "likes" DESC, "title" ASC LIMIT -1 OFFSET 20"#
     assert pg(posts().limit(10).offset(5))?
         == r#"SELECT * FROM "posts" LIMIT 10 OFFSET 5"#
+}
+
+test "limits and offsets stay within what databases accept" {
+    let plan = posts().limit(std.u64.MAX).offset(std.u64.MAX)
+    let capped = "LIMIT 9223372036854775807 OFFSET 9223372036854775807"
+    assert pg(plan)? == "SELECT * FROM \"posts\" $capped"
+    assert lite(plan)? == "SELECT * FROM \"posts\" $capped"
 }
 
 test "identifiers are quoted" {
