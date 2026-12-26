@@ -90,8 +90,8 @@ priv fn get_todo(id: i64) -> http.Response needs { hematite.orm.Backend }
 }
 
 /// Stores a todo.
-priv fn create_todo(body: NewTodo) -> http.Response needs { hematite.orm.Backend }
-    fails { hematite.core.ApiError } {
+priv fn create_todo(body: NewTodo) -> http.Response
+    needs { hematite.orm.Backend } fails { hematite.core.ApiError } {
     let draft = Todo { title: body.title.clone(), done: false }
     let stored = hematite.orm.objects<Todo>().create(draft) catch {
         problem => fail hematite.core.ApiError.from_orm(problem),
