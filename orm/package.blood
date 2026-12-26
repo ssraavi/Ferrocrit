@@ -1,4 +1,4 @@
-/// `hematite.orm`: models, expressions and lazy querysets over `sql.Db`.
+/// `hematite.orm`: models, expressions, lazy querysets and their backend.
 /// Ported from `siderite-orm` and the SQL compiler of `siderite-backends`.
 Package {
     name: "hematite.orm"

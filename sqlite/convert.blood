@@ -1,0 +1,68 @@
+/// Conversions between `sql` and `bsqlite` values and errors.
+namespace hematite.sqlite
+
+/// Converts a parameter for binding.
+priv fn to_engine(value: sql.Val) -> bsqlite.OwnedVal fails { sql.Error } {
+    match value {
+        .Null => .Null,
+        .Bool(flag) => .Int(if flag { 1 } else { 0 }),
+        .Int(number) => .Int(number),
+        .Real(number) => .Real(number),
+        .Text(text) => bsqlite.OwnedVal.text(text),
+        .Bytes(bytes) => bsqlite.OwnedVal.blob(bytes.view_of()),
+        .Ext { .. } => fail sql.Error.Usage,
+    }
+}
+
+/// Copies a fetched cell; text must be valid UTF-8.
+priv fn from_engine(cell: bsqlite.OwnedVal) -> sql.Val fails { sql.Error } {
+    match cell {
+        .Null => .Null,
+        .Int(number) => .Int(number),
+        .Real(number) => .Real(number),
+        .Text(bytes) => {
+            .Text(std.bytes.to_str(bytes.view_of()) ?? fail sql.Error.Decode)
+        }
+        .Blob(bytes) => .Bytes(bytes.clone()),
+    }
+}
+
+/// Maps an engine error; call it before cleaning up the failed statement.
+///
+/// Args:
+///     db: The connection, which remembers the violated constraint.
+///     problem: The engine's error.
+///
+/// Returns:
+///     The error every `sql` backend reports for this problem.
+priv fn error_of(db: bsqlite.Database, problem: bsqlite.Error) -> sql.Error {
+    match problem {
+        .Constraint => match db.last_constraint_kind() {
+            .Some(.Unique) | .Some(.PrimaryKey) | .Some(.RowId) => {
+                .UniqueViolation
+            }
+            .Some(.ForeignKey) => .ForeignKeyViolation,
+            _ => .Constraint,
+        },
+        other => plain_error(other),
+    }
+}
+
+/// Maps an engine error that needs no connection.
+priv fn plain_error(problem: bsqlite.Error) -> sql.Error {
+    match problem {
+        .Io | .BrokenPipe => .Connection,
+        .Busy => .Busy,
+        .Constraint => .Constraint,
+        .Sql { at } => .Syntax { at },
+        .NotFound => .NotFound,
+        .Mismatch | .IntegerOverflow => .Decode,
+        .Transaction => .Transaction,
+        .Usage | .Unsupported | .Ambiguous => .Usage,
+        .Truncated
+        | .Corrupt
+        | .InvalidHeader
+        | .ResourceLimit
+        | .Full => .Internal,
+    }
+}

@@ -139,12 +139,21 @@ priv fn answer(router: http.Router, text: str) -> u64 needs { http.App } {
     }
 }
 
-/// Times query construction, compilation and SQLite reads.
-priv fn bench_orm() needs { sql.Db, std.sys.Stdio }
+/// Times SQLite reads on the provided backend.
+///
+/// Args:
+///     prefix: Starts the benchmark names.
+priv fn bench_reads(prefix: str) needs { hematite.orm.Backend, std.sys.Stdio }
     fails { std.sys.IoError, sql.Error, hematite.orm.Error } {
     seed()?
     assert fetch_all() == 100
     assert fetch_one() == 49
+    measure("$prefix/sqlite_fetch_100_rows", { => fetch_all() })?
+    measure("$prefix/get_by_pk", { => fetch_one() })?
+}
+
+/// Times query construction and compilation.
+priv fn bench_queries() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let sets = [build_query()]
     measure("orm/queryset_build", { => build_query().plan().filters.len() })?
     measure("orm/compile/sqlite", {
@@ -153,9 +162,6 @@ priv fn bench_orm() needs { sql.Db, std.sys.Stdio }
     measure("orm/compile/postgres", {
         => compile_length(opaque(sets), .Postgres)
     })?
-    measure("orm/sqlite_fetch_100_rows", { => fetch_all() })?
-    measure("orm/get_by_pk", { => fetch_one() })?
-    measure("orm/get_by_pk/raw_sql_floor", { => fetch_one_raw() })?
 }
 
 /// Compiles a queryset and returns the length of its SQL.
@@ -168,26 +174,16 @@ priv fn compile_length(
 }
 
 /// Fetches every widget and returns how many there are.
-priv fn fetch_all() -> u64 needs { sql.Db } {
+priv fn fetch_all() -> u64 needs { hematite.orm.Backend } {
     let rows = hematite.orm.objects<Widget>().all() ?? return 0
     rows.len()
 }
 
 /// Fetches one widget by key and returns its price.
-priv fn fetch_one() -> u64 needs { sql.Db } {
+priv fn fetch_one() -> u64 needs { hematite.orm.Backend } {
     let by_id = hematite.orm.col("id").eq(LOOKUP_ID.black_box())
     let row = hematite.orm.objects<Widget>().get(by_id) ?? return 0
     row.price.to_u64()
-}
-
-/// Fetches the same widget with fixed SQL, to show the cost below the ORM.
-priv fn fetch_one_raw() -> u64 needs { sql.Db } {
-    let key = sql.int(LOOKUP_ID.black_box())
-    let rows = sql.query_as<Widget>(
-        "SELECT id, name, price, active FROM widgets WHERE id = ?",
-        [key],
-    ) ?? return 0
-    rows[0].price.to_u64()
 }
 
 /// Runs every benchmark.
@@ -196,7 +192,11 @@ pub fn main() -> u8 {
         try {
             bench_validation()?
             provide { Routes, hematite.core.Adapter } { bench_requests()? }
-            provide { sql.sqlite.Memory } { bench_orm()? }
+            bench_queries()?
+            provide { hematite.sqlite.Memory } { bench_reads("orm")? }
+            provide { sql.sqlite.Memory, hematite.orm.OverSql } {
+                bench_reads("orm_over_sql")?
+            }
             0
         } catch {
             _ => {

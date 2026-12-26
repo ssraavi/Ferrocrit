@@ -2,7 +2,7 @@
 namespace hematite.orm
 
 /// The model of Siderite's ORM benchmarks.
-@derive(hematite.orm.Model, sql.Row, Eq, Show)
+@derive(hematite.orm.Model, Eq, Show)
 @hematite.orm.Model(table: "widgets", ordering: "id")
 struct Widget {
     @hematite.orm.Model(primary_key: true, auto: true)
@@ -13,8 +13,8 @@ struct Widget {
 }
 
 /// Creates the table and `count` widgets priced 0, 1, 2, ...
-priv fn seed(count: i64) needs { sql.Db } fails { sql.Error, Error } {
-    sql.exec_script(create_table<Widget>(.Sqlite))?
+priv fn seed(count: i64) needs { Backend } fails { sql.Error, Error } {
+    Backend.script(create_table<Widget>(.Sqlite))?
     for i in 0..count {
         let made = objects<Widget>().create(Widget {
             name: "widget-$i",
@@ -31,7 +31,7 @@ test "create table matches siderite's schema" {
 }
 
 test "rows are created, filtered and counted" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, OverSql } {
         seed(10)?
         let active = objects<Widget>().filter(col("active").eq(true))
         assert active.count()? == 5
@@ -45,7 +45,7 @@ test "rows are created, filtered and counted" {
 }
 
 test "get wants exactly one row" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, OverSql } {
         seed(3)?
         assert objects<Widget>().get(col("id").eq(2i64))?.name == "widget-1"
         let none = try objects<Widget>().get(col("id").eq(99i64))
@@ -65,7 +65,7 @@ test "only an equality on the key lifts the limit of get" {
 }
 
 test "update and delete respect a limit" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, OverSql } {
         seed(5)?
         let first_two = objects<Widget>().limit(2)
         assert first_two.update([assign("price", 100i64)])? == 2

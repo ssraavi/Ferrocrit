@@ -1,0 +1,115 @@
+/// The database a queryset runs on.
+namespace hematite.orm
+
+/// Whether a statement only reads.
+///
+/// SQLite serves reads from their own connections, beside the one writer.
+@derive(Copy, Eq, Show)
+pub enum Access { Read, Write }
+
+/// Runs compiled statements.
+///
+/// Rows come back as one flat list, so that a result costs one allocation
+/// and each value is converted once.
+pub service Backend {
+    /// The SQL dialect to compile for.
+    fn dialect() -> sql.Dialect
+    /// Runs a statement that returns rows.
+    fn fetch(access: Access, text: str, params: [sql.Val]) -> Cells
+        fails { sql.Error }
+    /// Runs a statement and returns the number of rows it changed.
+    fn execute(text: str, params: [sql.Val]) -> i64 fails { sql.Error }
+    /// Runs several statements without parameters, such as DDL.
+    fn script(text: str) fails { sql.Error }
+}
+
+/// The cells of a result, row after row.
+@derive(Eq, Show)
+pub struct Cells {
+    priv width: u64,
+    priv values: Vec<sql.Val>,
+    priv position: u64 = 0,
+}
+
+/// Creates a result.
+///
+/// Args:
+///     width: Cells per row.
+///     values: The cells, row after row.
+///
+/// Returns:
+///     The result, positioned at its first cell.
+pub fn Cells.new(width: u64, move values: Vec<sql.Val>) -> Cells {
+    Cells { width, values }
+}
+
+/// Returns the number of rows.
+pub fn Cells.row_count(cells: Cells) -> u64 {
+    if cells.width == 0 { 0 } else { cells.values.len() / cells.width }
+}
+
+/// Returns whether any cell is left.
+pub fn Cells.has_next(cells: Cells) -> bool {
+    cells.position < cells.values.len()
+}
+
+/// Takes the next cell.
+///
+/// Args:
+///     cells: The result; moves on by one cell.
+///
+/// Returns:
+///     The converted value; fails with `NotFound` after the last cell and
+///     `Decode` when the type does not match.
+pub fn Cells.next<T: ColumnType>(mut cells: Cells) -> T from {}
+    fails { sql.Error } {
+    if !cells.has_next() { fail sql.Error.NotFound }
+    let index = cells.position
+    cells.position += 1
+    let cell = std.mem.replace(mut cells.values[index], sql.Val.Null)
+    ColumnType.decode<T>(move cell)?
+}
+
+/// Runs querysets on any `sql.Db` layer.
+///
+/// It is the way to use PostgreSQL, or to take part in a `sql.tx` through
+/// `sql.InTx`. For SQLite, `hematite.sqlite` is faster.
+pub layer OverSql: Backend needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn fetch(access: Access, text: str, params: [sql.Val]) -> Cells
+        fails { sql.Error } {
+        let kind: sql.BatchKind = if access is .Read {
+            .Query
+        } else {
+            .Returning
+        }
+        match move sql.Db.run(.Auto, kind, text, params, statement_id(text))? {
+            .Rows(rows) => flatten(move rows),
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn execute(text: str, params: [sql.Val]) -> i64 fails { sql.Error } {
+        sql.exec(text, params)?
+    }
+
+    fn script(text: str) fails { sql.Error } { sql.exec_script(text)? }
+}
+
+/// Identifies a statement for the connection's cache; never 0.
+priv fn statement_id(text: str) -> u64 {
+    std.num.max(std.hash.wyhash(text, 0), 1)
+}
+
+/// Joins the rows of a result.
+priv fn flatten(move rows: sql.Rows) -> Cells {
+    let width = rows.columns.len()
+    let values: Vec<sql.Val> = Vec.with_capacity(width * rows.items.len())
+    let sql.Rows { items, .. } = move rows
+    for record in move items {
+        let sql.Record { vals } = move record
+        values.append_move(move vals)
+    }
+    Cells.new(width, move values)
+}

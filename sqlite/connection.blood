@@ -1,0 +1,165 @@
+/// One connection with its prepared statements.
+namespace hematite.sqlite
+
+/// Prepared statements kept per connection.
+priv const MAX_STATEMENTS: u64 = 64
+
+/// A connection and the statements prepared on it.
+///
+/// `texts[i]` is the SQL of `statements[i]`. A statement is taken out while
+/// it runs and put back when it succeeds.
+priv linear struct Connection {
+    priv db: bsqlite.Database,
+    priv texts: Vec<str>,
+    priv statements: Vec<Option<bsqlite.Statement>>,
+    /// The slot to reuse next once all are taken.
+    priv oldest: u64,
+}
+
+/// Wraps an open database.
+priv fn new_connection(move db: bsqlite.Database) -> Connection {
+    Connection {
+        db: move db,
+        texts: [],
+        statements: Vec.new_linear<Option<bsqlite.Statement>>(),
+        oldest: 0,
+    }
+}
+
+/// Releases a statement, undoing a write it has not finished.
+priv fn discard(move statement: bsqlite.Statement, mut db: bsqlite.Database)
+    needs { std.sys.Fs } {
+    match move bsqlite.Statement.cancel(move statement, mut db) {
+        .Closed => {}
+        // The error that led here is already being reported.
+        .Failed(_) => {}
+        .WrongOwner(orphan) => release_orphan(move orphan),
+    }
+}
+
+/// Releases a statement whose connection is gone.
+priv fn release_orphan(move statement: bsqlite.Statement) {
+    loop (current: bsqlite.Statement = move statement) {
+        match move bsqlite.Statement.release_closed(move current) {
+            .None => break,
+            .Some(still) => continue(move still),
+        }
+    }
+}
+
+/// Closes a connection and its statements.
+priv fn close_connection(move connection: Connection)
+    needs { std.sys.Fs } {
+    let Connection { db, statements, .. } = move connection
+    for slot in move statements {
+        match move slot {
+            .Some(statement) => discard(move statement, mut db),
+            .None => {}
+        }
+    }
+    bsqlite.Database.close(move db)
+}
+
+/// Finds or reserves the slot of a statement.
+priv fn slot_of(mut connection: Connection, text: str) -> u64
+    needs { std.sys.Fs } {
+    for i in 0..connection.texts.len() {
+        if connection.texts[i] == text { return i }
+    }
+    if connection.texts.len() < MAX_STATEMENTS {
+        connection.texts.push(text.clone())
+        connection.statements.push_linear(.None)
+        return connection.texts.len() - 1
+    }
+    let slot = connection.oldest
+    connection.oldest = (slot + 1) % MAX_STATEMENTS
+    connection.texts[slot] = text.clone()
+    match move std.mem.replace(mut connection.statements[slot], .None) {
+        .Some(evicted) => discard(move evicted, mut connection.db),
+        .None => {}
+    }
+    slot
+}
+
+/// Puts a statement back into its slot, which [[run]] left empty.
+priv fn keep(
+    mut connection: Connection,
+    slot: u64,
+    move statement: bsqlite.Statement,
+) needs { std.sys.Fs } {
+    let ready: Option<bsqlite.Statement> = .Some(move statement)
+    let old = std.mem.replace(mut connection.statements[slot], move ready)
+    match move old {
+        .Some(extra) => discard(move extra, mut connection.db),
+        .None => {}
+    }
+}
+
+/// Runs one statement to its end.
+///
+/// Args:
+///     connection: Where to run it.
+///     text: The SQL, which also identifies the cached statement.
+///     params: Values for its placeholders.
+///
+/// Returns:
+///     The rows; none for a statement that returns nothing.
+priv fn run(mut connection: Connection, text: str, params: [sql.Val])
+    -> hematite.orm.Cells
+    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    // `CURRENT_TIMESTAMP` and `'now'` read the time set here.
+    connection.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let slot = slot_of(mut connection, text)
+    let taken = std.mem.replace(mut connection.statements[slot], .None)
+    let statement = match move taken {
+        .Some(ready) => move ready,
+        .None => connection.db.prepare(text) catch {
+            problem => fail error_of(connection.db, problem),
+        },
+    }
+    match (try drain(mut statement, mut connection.db, params)) {
+        .Ok(cells) => {
+            keep(mut connection, slot, move statement)
+            cells
+        }
+        .Err(problem) => {
+            discard(move statement, mut connection.db)
+            fail problem
+        }
+    }
+}
+
+/// Binds the parameters, copies every row and resets the statement.
+priv fn drain(
+    mut statement: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    params: [sql.Val],
+) -> hematite.orm.Cells needs { std.sys.Fs } fails { sql.Error } {
+    if params.len() != statement.parameter_count().to_u64() {
+        fail sql.Error.Usage
+    }
+    for i in 0..params.len() {
+        let value = to_engine(params[i])?
+        statement.bind((i + 1).to_u32(), value) catch {
+            problem => fail error_of(db, problem),
+        }
+    }
+    let values: Vec<sql.Val> = []
+    while step(mut statement, mut db)? is .Row {
+        for column in 0..statement.column_count() {
+            let cell = statement.column(column) catch {
+                problem => fail plain_error(problem),
+            }
+            values.push(from_engine(cell)?)
+        }
+    }
+    let width = statement.column_count().to_u64()
+    statement.reset(mut db) catch { problem => fail error_of(db, problem) }
+    hematite.orm.Cells.new(width, move values)
+}
+
+/// Advances a statement by one row.
+priv fn step(mut statement: bsqlite.Statement, mut db: bsqlite.Database)
+    -> bsqlite.StepResult needs { std.sys.Fs } fails { sql.Error } {
+    statement.step(mut db) catch { problem => fail error_of(db, problem) }
+}

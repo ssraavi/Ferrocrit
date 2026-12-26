@@ -117,7 +117,7 @@ fn request_text(head: str, body: str) -> str {
 }
 
 /// Row type of the ORM benchmarks.
-@derive(hematite.orm.Model, sql.Row)
+@derive(hematite.orm.Model)
 @hematite.orm.Model(table: "widgets", ordering: "id")
 struct Widget {
     @hematite.orm.Model(primary_key: true, auto: true)
@@ -134,8 +134,10 @@ const ROWS: i64 = 100
 const LOOKUP_ID: i64 = 50
 
 /// Creates and fills the benchmark table.
-fn seed() needs { sql.Db } fails { hematite.orm.Error, sql.Error } {
-    sql.exec_script(hematite.orm.create_table<Widget>(.Sqlite))?
+fn seed() needs { hematite.orm.Backend } fails { hematite.orm.Error, sql.Error } {
+    hematite.orm.Backend.script(
+        hematite.orm.create_table<Widget>(.Sqlite),
+    )?
     for i in 0..ROWS {
         let _ = hematite.orm.objects<Widget>().create(Widget {
             name: "widget-$i",

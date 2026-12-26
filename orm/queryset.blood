@@ -92,6 +92,14 @@ pub fn QuerySet.distinct<M>(move set: QuerySet<M>) -> QuerySet<M> {
     set
 }
 
+/// Decodes every row of a result.
+priv fn decode_all<M: Model>(move cells: Cells) -> Vec<M> from {}
+    fails { sql.Error } {
+    let rows: Vec<M> = Vec.with_capacity(cells.row_count())
+    while cells.has_next() { rows.push(Model.decode<M>(mut cells)?) }
+    rows
+}
+
 /// Fetches every matching row.
 ///
 /// Args:
@@ -99,19 +107,20 @@ pub fn QuerySet.distinct<M>(move set: QuerySet<M>) -> QuerySet<M> {
 ///
 /// Returns:
 ///     The rows; fails with [[Error]]`.Database`.
-pub fn QuerySet.all<M: Model + sql.Row>(set: QuerySet<M>) -> Vec<M> from {}
-    needs { sql.Db } fails { Error } {
+pub fn QuerySet.all<M: Model>(set: QuerySet<M>) -> Vec<M> from {}
+    needs { Backend } fails { Error } {
     try {
-        let query = compile_select(set.plan, sql.Db.dialect())?
-        sql.query_as<M>(query.text, query.params.view_of())?
+        let query = compile_select(set.plan, Backend.dialect())?
+        let params = query.params.view_of()
+        decode_all<M>(Backend.fetch(.Read, query.text, params)?)?
     } catch {
         problem => fail Error.Database(problem),
     }
 }
 
 /// Fetches the first row, or `.None`.
-pub fn QuerySet.first<M: Model + sql.Row>(move set: QuerySet<M>)
-    -> Option<M> from {} needs { sql.Db } fails { Error } {
+pub fn QuerySet.first<M: Model>(move set: QuerySet<M>)
+    -> Option<M> from {} needs { Backend } fails { Error } {
     let rows = set.limit(1).all()?
     (try rows.pop()).ok()
 }
@@ -126,10 +135,10 @@ pub fn QuerySet.first<M: Model + sql.Row>(move set: QuerySet<M>)
 ///
 /// Returns:
 ///     The row; fails with `DoesNotExist` or `MultipleObjectsReturned`.
-pub fn QuerySet.get<M: Model + sql.Row>(
+pub fn QuerySet.get<M: Model>(
     move set: QuerySet<M>,
     move predicate: Expr,
-) -> M from {} needs { sql.Db } fails { Error } {
+) -> M from {} needs { Backend } fails { Error } {
     set.plan.filters.push(move predicate)
     let flat = set.plan.is_flat()
     if flat { set.plan.ordering = [] }
@@ -145,18 +154,20 @@ pub fn QuerySet.get<M: Model + sql.Row>(
 
 /// Counts the matching rows.
 pub fn QuerySet.count<M: Model>(set: QuerySet<M>) -> u64 from {}
-    needs { sql.Db } fails { Error } {
+    needs { Backend } fails { Error } {
     try {
-        let query = compile_count(set.plan, sql.Db.dialect())?
-        sql.scalar<u64>(query.text, query.params.view_of())?
+        let query = compile_count(set.plan, Backend.dialect())?
+        let params = query.params.view_of()
+        let cells = Backend.fetch(.Read, query.text, params)?
+        cells.next<i64>()?.to_u64()
     } catch {
         problem => fail Error.Database(problem),
     }
 }
 
 /// Returns whether any row matches.
-pub fn QuerySet.exists<M: Model + sql.Row>(move set: QuerySet<M>) -> bool
-    from {} needs { sql.Db } fails { Error } {
+pub fn QuerySet.exists<M: Model>(move set: QuerySet<M>) -> bool
+    from {} needs { Backend } fails { Error } {
     set.plan.ordering = []
     set.first()? is .Some(_)
 }
@@ -169,16 +180,18 @@ pub fn QuerySet.exists<M: Model + sql.Row>(move set: QuerySet<M>) -> bool
 ///
 /// Returns:
 ///     The stored row, with its generated key and defaults.
-pub fn QuerySet.create<M: Model + sql.Row>(set: QuerySet<M>, object: M) -> M
-    from {} needs { sql.Db } fails { Error } {
+pub fn QuerySet.create<M: Model>(set: QuerySet<M>, object: M) -> M
+    from {} needs { Backend } fails { Error } {
     try {
         let query = compile_insert(
             set.plan.table,
             Model.values(object).view_of(),
             set.plan.columns.view_of(),
-            sql.Db.dialect(),
+            Backend.dialect(),
         )?
-        sql.returning_one<M>(query.text, query.params.view_of())?
+        let params = query.params.view_of()
+        let cells = Backend.fetch(.Write, query.text, params)?
+        Model.decode<M>(mut cells)?
     } catch {
         problem => fail Error.Database(problem),
     }
@@ -193,12 +206,12 @@ pub fn QuerySet.create<M: Model + sql.Row>(set: QuerySet<M>, object: M) -> M
 /// Returns:
 ///     The number of rows changed.
 pub fn QuerySet.update<M: Model>(set: QuerySet<M>, values: Vec<Assignment>)
-    -> i64 from {} needs { sql.Db } fails { Error } {
+    -> i64 from {} needs { Backend } fails { Error } {
     try {
         let key = Model.key<M>()
-        let dialect = sql.Db.dialect()
+        let dialect = Backend.dialect()
         let query = compile_update(set.plan, key, values.view_of(), dialect)?
-        sql.exec(query.text, query.params.view_of())?
+        Backend.execute(query.text, query.params.view_of())?
     } catch {
         problem => fail Error.Database(problem),
     }
@@ -206,14 +219,14 @@ pub fn QuerySet.update<M: Model>(set: QuerySet<M>, values: Vec<Assignment>)
 
 /// Deletes every matching row and returns how many there were.
 pub fn QuerySet.delete<M: Model>(set: QuerySet<M>) -> i64 from {}
-    needs { sql.Db } fails { Error } {
+    needs { Backend } fails { Error } {
     try {
         let query = compile_delete(
             set.plan,
             Model.key<M>(),
-            sql.Db.dialect(),
+            Backend.dialect(),
         )?
-        sql.exec(query.text, query.params.view_of())?
+        Backend.execute(query.text, query.params.view_of())?
     } catch {
         problem => fail Error.Database(problem),
     }

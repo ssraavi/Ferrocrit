@@ -45,7 +45,7 @@ priv fn check_ordering(ordering: str, fields: Vec<std.meta.Field>)
     }
 }
 
-/// Builds the five trait functions for a model.
+/// Builds the six trait functions for a model.
 priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan
     fails { std.meta.Refused } {
     let fields = model_fields(s)?
@@ -57,14 +57,29 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan
     let define = std.meta.declared_use(s, "hematite.orm.column_def")?
     let assign_fn = std.meta.declared_use(s, "hematite.orm.assign")?
     let parse = std.meta.declared_use(s, "hematite.orm.parse_ordering")?
+    let next = std.meta.declared_use(s, "hematite.orm.Cells.next")?
     let b = std.meta.builder(s)
     let row = std.meta.param(mut b, 0)
     let columns: Vec<std.meta.Expr> = []
     let values: Vec<std.meta.Expr> = []
+    let steps: Vec<std.meta.Step> = []
+    let inits: Vec<std.meta.FieldInit> = []
     let key = ""
     for f in fields {
         let name = f.name.clone()
         let flags = flags_of(f)?
+        // Bound in order, since each call takes the next cell of the row.
+        let slot = std.meta.numbered("cell_", inits.len())
+        steps.push(std.meta.Step.Let {
+            name: slot.clone(),
+            ty: f.ty,
+            value: quote { $next::<$(f.ty)>(mut $row)? },
+        })
+        let cell = std.meta.local(mut b, slot)
+        inits.push(std.meta.FieldInit {
+            name: name.clone(),
+            value: quote { move $cell },
+        })
         columns.push(quote { $define::<$(f.ty)>($name, $flags) })
         if flags & IS_AUTO == 0 {
             let value = std.meta.field_expr(mut b, row, f.name)
@@ -78,12 +93,15 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan
         }
     }
     if key.is_empty() { fail refused("", "mark one field primary_key") }
+    let record = std.meta.quote_record(mut b, s.target, inits)
+    let decode = std.meta.seq(mut b, steps, record)
     std.meta.emit(b, [
         impl_fn("table", quote { $table }),
         impl_fn("key", quote { $key }),
         impl_fn("columns", quote { [..$columns] }),
         impl_fn("ordering", quote { $parse($ordering) }),
         impl_fn("values", quote { [..$values] }),
+        impl_fn("decode", decode),
     ])
 }
 

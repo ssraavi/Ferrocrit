@@ -12,8 +12,10 @@ flowchart TD
     core --> validation
     core --> http[pkg/http]
     openapi --> validation
+    app --> sqlite[hematite.sqlite]
+    sqlite --> orm
+    sqlite --> bsqlite[pkg/bsqlite]
     orm --> sql[pkg/sql]
-    sql --> sqlite[sql.sqlite]
 ```
 
 | Package | Responsibility | Host access |
@@ -21,6 +23,7 @@ flowchart TD
 | `hematite.validation` | Decode, coerce and check input; JSON Schema | None |
 | `hematite.openapi` | OpenAPI 3.1 document and documentation pages | None |
 | `hematite.orm` | Models, expressions, SQL compiler, querysets | Clock, through `sql` |
+| `hematite.sqlite` | Connections and prepared statements on `bsqlite` | Files and clock |
 | `hematite.core` | Routes, extractors, problem documents, server | Network and scheduler |
 
 ## A request
@@ -46,7 +49,8 @@ operation ids stop the server before it listens.
 - `schema` registers the model once and returns a `$ref`.
 
 `@derive(hematite.orm.Model)` writes the table name, key, columns, default
-ordering and insert values. Both refuse invalid attributes at compile time.
+ordering, insert values and a decoder that reads cells by position. Both
+refuse invalid attributes at compile time.
 
 ## Querysets
 
@@ -54,6 +58,12 @@ A `QuerySet<M>` holds a `Plan`. The terminal functions compile it to SQL text
 plus parameters and run one statement. User values are always bound, never
 pasted into the text. Equal plans produce equal text, so the connection's
 statement cache is reused.
+
+Statements run on a `Backend` service with two implementations:
+
+- `hematite.sqlite.Open` keeps one writer and opens readers when needed. The
+  reader used last is reused first. Writes take turns on the writer.
+- `hematite.orm.OverSql` runs on any `sql.Db` layer.
 
 ## Serving
 

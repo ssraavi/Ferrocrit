@@ -57,6 +57,7 @@ curl 'http://127.0.0.1:8000/hello/world?shout=yes'
 | [`hematite.validation`](validation/README.md) | Decoding, rules, JSON Schema |
 | [`hematite.openapi`](openapi/README.md) | OpenAPI document and pages |
 | [`hematite.orm`](orm/README.md) | Models, querysets, SQL compiler |
+| [`hematite.sqlite`](sqlite/README.md) | SQLite backend on Blood's `bsqlite` |
 
 `examples/hello_world` is the smallest application, and `bench/todo` is a CRUD
 API on SQLite.
@@ -65,12 +66,14 @@ API on SQLite.
 
 | | Siderite | Hematite |
 |---|---|---|
-| `POST /echo` (JSON) | 103,139 req/s | 266,032 req/s |
-| `GET /todos` (20 rows, SQLite) | 37,978 req/s | 29,200 req/s |
-| `POST /todos` (SQLite, every commit flushed) | 13,699 req/s | 6,533 req/s |
+| `POST /echo` (JSON) | 99,619 req/s | 262,473 req/s |
+| `GET /todos/1` (SQLite, by key) | 50,251 req/s | 83,403 req/s |
+| `GET /todos` (SQLite, 20 rows) | 37,735 req/s | 38,589 req/s |
+| `POST /todos` (SQLite) | 23,586 req/s | 26,731 req/s |
+| `POST /todos` (SQLite, every commit flushed) | 13,499 req/s | 7,915 req/s |
 
-One server core. Hematite is faster until a request reaches the database, and
-slower after that. [All results, method and caveats](docs/BENCHMARKS.md)
+One server core. Hematite is slower only when every commit must reach the
+disk. [All results, method and caveats](docs/BENCHMARKS.md)
 
 ## Development
 

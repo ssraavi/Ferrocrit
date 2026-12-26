@@ -20,10 +20,10 @@ routing/axum/path_param	535.97
 orm/queryset_build	895.41
 orm/compile/sqlite	337.12
 orm/compile/postgres	357.5
-orm/sqlite_fetch_100_rows	18776
+orm/sqlite_fetch_100_rows	19984
 orm/decode_100_rows/borrowed	15113
 orm/decode_100_rows/moved	5253.4
 orm/decode_100_rows/planned	6900.6
-orm/get_by_pk/siderite	1771.3
+orm/get_by_pk/siderite	1753.3
 orm/get_by_pk/rusqlite	328.85
 orm/get_by_pk/build_compile	681.56

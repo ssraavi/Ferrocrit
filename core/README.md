@@ -4,7 +4,7 @@ Routes, typed extraction, RFC 7807 errors, documentation routes and a
 multi-core server.
 
 ```blood
-layer Todos: hematite.core.App needs { sql.Db } {
+layer Todos: hematite.core.App needs { hematite.orm.Backend } {
     fn info() -> hematite.openapi.Info {
         hematite.openapi.Info { title: "Todos", version: "1.0.0" }
     }

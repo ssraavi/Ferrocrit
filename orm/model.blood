@@ -36,55 +36,88 @@ pub struct ColumnDef {
     pub flags: u64,
 }
 
-/// A Rust-style scalar with a column type.
+/// A scalar that a column can store.
 pub trait ColumnType {
+    /// Storage class used by [[create_table]].
     fn kind() -> ColumnKind
+    /// Whether the column accepts `NULL`.
     fn nullable() -> bool
+    /// Converts a fetched cell, taking over its text or bytes.
+    fn decode(move cell: sql.Val) -> Self fails { sql.Error }
 }
 
 impl ColumnType for i32 {
     fn kind() -> ColumnKind { .Integer }
     fn nullable() -> bool { false }
+    fn decode(move cell: sql.Val) -> i32 fails { sql.Error } {
+        sql.FromVal.from_val<i32>(cell)?
+    }
 }
 
 impl ColumnType for i64 {
     fn kind() -> ColumnKind { .Integer }
     fn nullable() -> bool { false }
+    fn decode(move cell: sql.Val) -> i64 fails { sql.Error } {
+        sql.FromVal.from_val<i64>(cell)?
+    }
 }
 
 impl ColumnType for f64 {
     fn kind() -> ColumnKind { .Real }
     fn nullable() -> bool { false }
+    fn decode(move cell: sql.Val) -> f64 fails { sql.Error } {
+        sql.FromVal.from_val<f64>(cell)?
+    }
 }
 
 impl ColumnType for bool {
     fn kind() -> ColumnKind { .Boolean }
     fn nullable() -> bool { false }
+    fn decode(move cell: sql.Val) -> bool fails { sql.Error } {
+        sql.FromVal.from_val<bool>(cell)?
+    }
 }
 
 impl ColumnType for str {
     fn kind() -> ColumnKind { .Text }
     fn nullable() -> bool { false }
+    fn decode(move cell: sql.Val) -> str fails { sql.Error } {
+        match move cell {
+            .Text(text) => text,
+            _ => fail sql.Error.Decode,
+        }
+    }
 }
 
 impl ColumnType for Vec<u8> {
     fn kind() -> ColumnKind { .Bytes }
     fn nullable() -> bool { false }
+    fn decode(move cell: sql.Val) -> Vec<u8> fails { sql.Error } {
+        match move cell {
+            .Bytes(bytes) => bytes,
+            _ => fail sql.Error.Decode,
+        }
+    }
 }
 
 impl<T: ColumnType> ColumnType for Option<T> {
     fn kind() -> ColumnKind { ColumnType.kind<T>() }
     fn nullable() -> bool { true }
+    fn decode(move cell: sql.Val) -> Option<T> fails { sql.Error } {
+        if cell.is_null() { return .None }
+        .Some(ColumnType.decode<T>(move cell)?)
+    }
 }
 
 /// A struct stored as rows of one table.
 ///
-/// Derive it next to `sql.Row`, which decodes the rows.
+/// Rows are decoded by position, in field order.
 @deriver(
     hematite.orm.derive_model,
     attrs: hematite.orm.ModelAttrs,
     uses: [
         hematite.orm.assign,
+        hematite.orm.Cells.next,
         hematite.orm.column_def,
         hematite.orm.parse_ordering,
     ],
@@ -100,6 +133,8 @@ pub trait Model {
     fn ordering() -> Vec<Order>
     /// Values to insert: every column that the database does not generate.
     fn values(row: Self) -> Vec<Assignment>
+    /// Decodes the next row; its cells are in field order.
+    fn decode(mut cells: Cells) -> Self from {} fails { sql.Error }
 }
 
 /// Describes a column of type `T`.

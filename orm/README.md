@@ -1,9 +1,9 @@
 # hematite.orm
 
-Django-style models and lazy querysets over Blood's `sql.Db` service.
+Django-style models and lazy querysets.
 
 ```blood
-@derive(hematite.orm.Model, sql.Row)
+@derive(hematite.orm.Model)
 @hematite.orm.Model(table: "users", ordering: "-created,id")
 struct User {
     @hematite.orm.Model(primary_key: true, auto: true)
@@ -14,7 +14,8 @@ struct User {
     age: Option<i64>,
 }
 
-fn adults() -> Vec<User> needs { sql.Db } fails { hematite.orm.Error } {
+fn adults() -> Vec<User> needs { hematite.orm.Backend }
+    fails { hematite.orm.Error } {
     hematite.orm.objects<User>()
         .filter(hematite.orm.col("age").ge(18i64))
         .exclude(hematite.orm.col("email").ends_with("@example.com"))
@@ -51,5 +52,13 @@ these. Implement `ColumnType` for your own.
 
 ## Databases
 
-Provide any `sql.Db` layer. SQLite is tested. The compiler also writes
-PostgreSQL SQL, tested as text and not yet against a server.
+Querysets run on whichever `Backend` layer you provide:
+
+| Layer | Use |
+|---|---|
+| [`hematite.sqlite.Open`](../sqlite/README.md) | A SQLite file |
+| `hematite.sqlite.Memory` | SQLite in memory, for tests |
+| `hematite.orm.OverSql` | Any `sql.Db` layer, such as `sql.pg` |
+
+`OverSql` also takes part in a `sql.tx`, through `sql.InTx`. The compiler
+writes PostgreSQL SQL, tested as text and not yet against a server.

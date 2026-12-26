@@ -11,7 +11,7 @@ Ported from Siderite commit `2a355e3` to Blood 0.0.23.
 | `siderite-openapi` | `hematite.openapi` | Partly ported |
 | `siderite-core` | `hematite.core` | Partly ported |
 | `siderite-orm` | `hematite.orm` | Partly ported |
-| `siderite-backends` | `hematite.orm` over `pkg/sql` | SQLite runs; PostgreSQL SQL is compiled and tested as text only |
+| `siderite-backends` | `hematite.sqlite`, `hematite.orm.OverSql` | SQLite runs; PostgreSQL SQL is compiled and tested as text only |
 | `siderite-macros` | Compile-time derives | `Validate` + `Schema` and `Model` |
 | `siderite-bench`, `benchmarks/` | `bench/` | Four Criterion suites and the plain and SQLite HTTP suites |
 | `siderite` (facade) | None | Applications depend on the packages directly |
@@ -21,7 +21,7 @@ Ported from Siderite commit `2a355e3` to Blood 0.0.23.
 | `siderite-sessions` | None | Not ported |
 | `siderite-config` | None | Not ported |
 | `siderite-sql-macros` | None | Not ported |
-| `siderite-testkit` | None | `http.call` and `sql.sqlite.Memory` cover the basics |
+| `siderite-testkit` | None | `http.call` and `hematite.sqlite.Memory` cover the basics |
 
 ## Not ported within the ported packages
 
@@ -47,11 +47,11 @@ only a Hematite surface.
 | `#[derive(Validate, Schema)]` | `@derive(hematite.validation.Validate)` |
 | `#[field(min_length = 1)]` | `@hematite.validation.Validate(min_length: 1)` |
 | `#[model_config(extra = "forbid")]` | `@hematite.validation.Validate(extra_forbid: true)` |
-| `#[derive(Model)]` | `@derive(hematite.orm.Model, sql.Row)` |
+| `#[derive(Model)]` | `@derive(hematite.orm.Model)` |
 | `#[model(table = "todos", ordering = ["-id"])]` | `@hematite.orm.Model(table: "todos", ordering: "-id")` |
 | `#[get("/todos/{id}")] async fn` | A route in `App.routes`, an arm in `App.handle` |
 | `Path<T>`, `Query<T>`, `Json<T>` arguments | `core.path<T>`, `core.query<T>`, `core.json_body<T>` calls |
-| `Provided<Db>` | `needs { sql.Db }` on the layer |
+| `Provided<Db>` | `needs { hematite.orm.Backend }` on the layer |
 | `Result<T, ApiError>` | `-> T fails { ApiError }` |
 | `Todo::objects(&db)` | `hematite.orm.objects<Todo>()` |
 | `Todo::id.eq(id)` | `hematite.orm.col("id").eq(id)` |
@@ -76,6 +76,9 @@ only a Hematite surface.
   request before the application sees it.
 - **Malformed JSON and path parameters** return the same status, location and
   code, but the message wording comes from a different parser.
+- **HTTP/1.0 keep-alive does not work.** `pkg/http` keeps the connection open
+  but strips the header that tells the client so, and the client waits. This
+  affects `ab -k`, for example. HTTP/1.1 and plain HTTP/1.0 work.
 - **SQLite is Blood's `bsqlite`,** not the C library. Read its
   [limits](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/bsqlite/README.md)
   before trusting it with data.

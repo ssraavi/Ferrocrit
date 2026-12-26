@@ -5,7 +5,6 @@ namespace bench.todo
 @derive(
     hematite.orm.Model,
     hematite.validation.Validate,
-    sql.Row,
     std.Json,
     Eq,
     Show,
@@ -36,7 +35,7 @@ priv const LIST: u32 = 1
 priv const GET: u32 = 2
 
 /// The application.
-pub layer Todos: hematite.core.App needs { sql.Db } {
+pub layer Todos: hematite.core.App needs { hematite.orm.Backend } {
     fn info() -> hematite.openapi.Info {
         hematite.openapi.Info { title: "Todo Benchmark", version: "1.0.0" }
     }
@@ -72,7 +71,7 @@ pub layer Todos: hematite.core.App needs { sql.Db } {
 }
 
 /// Lists the 20 newest todos.
-priv fn list_todos() -> http.Response needs { sql.Db }
+priv fn list_todos() -> http.Response needs { hematite.orm.Backend }
     fails { hematite.core.ApiError } {
     let items = hematite.orm.objects<Todo>().limit(20).all() catch {
         problem => fail hematite.core.ApiError.from_orm(problem),
@@ -81,7 +80,7 @@ priv fn list_todos() -> http.Response needs { sql.Db }
 }
 
 /// Fetches one todo by its key.
-priv fn get_todo(id: i64) -> http.Response needs { sql.Db }
+priv fn get_todo(id: i64) -> http.Response needs { hematite.orm.Backend }
     fails { hematite.core.ApiError } {
     let by_id = hematite.orm.col("id").eq(id)
     let item = hematite.orm.objects<Todo>().get(by_id) catch {
@@ -91,7 +90,7 @@ priv fn get_todo(id: i64) -> http.Response needs { sql.Db }
 }
 
 /// Stores a todo.
-priv fn create_todo(body: NewTodo) -> http.Response needs { sql.Db }
+priv fn create_todo(body: NewTodo) -> http.Response needs { hematite.orm.Backend }
     fails { hematite.core.ApiError } {
     let draft = Todo { title: body.title.clone(), done: false }
     let stored = hematite.orm.objects<Todo>().create(draft) catch {
@@ -99,9 +98,6 @@ priv fn create_todo(body: NewTodo) -> http.Response needs { sql.Db }
     }
     hematite.core.json(201, stored)
 }
-
-/// Readers opened beside the one writer, as in Siderite's benchmark.
-priv const READERS: u64 = 10
 
 /// Serves `PATH` on `127.0.0.1:PORT`.
 ///
@@ -118,11 +114,12 @@ pub fn main() -> u8 {
             let port = std.num.parse_u16(args[0])?
             let full = std.sys.Env.var("SQLITE_SYNC") is .Some(mode)
                 && mode == "FULL"
-            provide { sql.sqlite.Open(args[1], readers: READERS) } {
-                if full {
-                    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
-                }
-                sql.exec_script(hematite.orm.create_table<Todo>(.Sqlite))?
+            let options = hematite.sqlite.OpenOptions {
+                synchronous: if full { .Full } else { .Normal },
+            }
+            provide { hematite.sqlite.Open(args[1], options) } {
+                let table = hematite.orm.create_table<Todo>(.Sqlite)
+                hematite.orm.Backend.script(table)?
                 provide { Todos, hematite.core.Adapter } {
                     std.sys.Stdio.eprintln("Serving on 127.0.0.1:$port")
                     hematite.core.serve(hematite.core.ServeConfig { port })?

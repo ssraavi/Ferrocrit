@@ -10,6 +10,7 @@ Package {
         }
         Dep { name: "hematite.openapi", caps: [] }
         Dep { name: "hematite.orm", caps: [.Clock] }
+        Dep { name: "hematite.sqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "hematite.validation", caps: [] }
         Dep {
             name: "http"

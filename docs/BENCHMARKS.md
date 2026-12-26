@@ -2,9 +2,8 @@
 
 Hematite against Siderite commit `2a355e3`, measured on 2026-12-26.
 
-**In short:** routing, extraction and validation are 2 to 8 times faster than
-in Siderite. Everything that reaches SQLite is slower, by 15 to 52 %, because
-Blood's own SQLite engine is slower than the C library Siderite uses.
+**In short:** Hematite is faster in every workload except `POST /todos` with
+every commit flushed to disk, where it is 41 % slower.
 
 These are results from one small virtual machine. Expect the direction to hold
 elsewhere, not the exact numbers.
@@ -16,28 +15,30 @@ Medians of five paired trials of 8 seconds. Every response was 2xx.
 
 | Request | Siderite req/s | Hematite req/s | Change | Server CPU per request |
 |---|---|---|---|---|
-| `GET /` (text) | 203,456 | 256,120 | +26 % * | 4.9 → 3.7 µs |
-| `GET /hello/world` (path) | 146,110 | 263,956 | +81 % * | 6.8 → 3.7 µs |
-| `POST /echo` (JSON) | 103,139 | 266,032 | +158 % * | 9.7 → 3.7 µs |
-| `GET /todos` (20 rows) | 37,978 | 29,200 | −23 % | 26.3 → 34.2 µs |
-| `GET /todos/1` (by key) | 49,282 | 39,360 | −20 % | 20.2 → 25.4 µs |
-| `POST /todos` (WAL, `NORMAL`) | 23,986 | 20,345 | −15 % | 37.1 → 43.4 µs |
-| `POST /todos` (WAL, `FULL`) | 13,699 | 6,533 | −52 % | 64.0 → 85.8 µs |
+| `GET /` (text) | 192,661 | 246,820 | +28 % * | 5.2 → 3.8 µs |
+| `GET /hello/world` (path) | 150,370 | 254,845 | +69 % * | 6.6 → 3.9 µs |
+| `POST /echo` (JSON) | 99,619 | 262,473 | +163 % * | 10.0 → 3.8 µs |
+| `GET /todos` (20 rows) | 37,735 | 38,589 | +2 % | 26.4 → 25.9 µs |
+| `GET /todos/1` (by key) | 50,251 | 83,403 | +66 % | 19.9 → 12.0 µs |
+| `POST /todos` (WAL, `NORMAL`) | 23,586 | 26,731 | +13 % | 37.7 → 32.2 µs |
+| `POST /todos` (WAL, `FULL`) | 13,499 | 7,915 | −41 % | 63.6 → 68.9 µs |
 
-\* Hematite reaches about 260,000 req/s on all three rows whatever the work,
+\* Hematite reaches about 250,000 req/s on all three rows whatever the work,
 which suggests `wrk` was the limit. The real gains may be larger.
 
 | Request | Siderite p99 | Hematite p99 | Siderite peak memory | Hematite peak memory |
 |---|---|---|---|---|
-| `GET /` | 0.32 ms | 0.15 ms | 7.2 MB | 3.0 MB |
-| `POST /echo` | 0.55 ms | 0.16 ms | 7.3 MB | 3.1 MB |
-| `GET /todos` | 1.02 ms | 1.47 ms | 11.2 MB | 10.4 MB |
-| `GET /todos/1` | 0.76 ms | 1.11 ms | 11.6 MB | 10.6 MB |
-| `POST /todos` (`NORMAL`) | 4.34 ms | 5.73 ms | 14.4 MB | 21.3 MB |
-| `POST /todos` (`FULL`) | 3.31 ms | 7.44 ms | 13.5 MB | 13.5 MB |
+| `GET /` | 0.34 ms | 0.16 ms | 7.3 MB | 3.0 MB |
+| `POST /echo` | 0.43 ms | 0.14 ms | 7.3 MB | 3.0 MB |
+| `GET /todos` | 0.93 ms | 1.14 ms | 11.2 MB | 8.6 MB |
+| `GET /todos/1` | 0.72 ms | 0.61 ms | 11.2 MB | 8.5 MB |
+| `POST /todos` (`NORMAL`) | 4.64 ms | 5.14 ms | 14.3 MB | 23.5 MB |
+| `POST /todos` (`FULL`) | 2.88 ms | 6.04 ms | 13.3 MB | 12.8 MB |
 
-With `synchronous=FULL`, Hematite used only 57 % of its core: it spends the
-rest of the time waiting for the disk, one commit at a time on the event loop.
+With `synchronous=FULL` both servers sync once per insert and use similar CPU
+time. Hematite uses only 55 % of its core, because its event loop waits for
+the disk. Siderite writes on another thread and keeps answering meanwhile,
+which probably explains the difference.
 
 ## In process
 
@@ -45,20 +46,40 @@ The same models, inputs and queries as Siderite's Criterion suites.
 
 | Benchmark | Siderite | Hematite | Ratio |
 |---|---|---|---|
-| `routing/static` | 695 ns | 87 ns | 8.0× faster |
-| `routing/path_param` | 852 ns | 166 ns | 5.1× faster |
-| `extract/json_validate_respond` | 2,526 ns | 613 ns | 4.1× faster |
-| `validation/parse_value/valid` | 8,793 ns | 2,578 ns | 3.4× faster |
-| `validation/parse_json/valid` | 12,509 ns | 4,573 ns | 2.7× faster |
-| `validation/parse_value/invalid_20_errors` | 7,806 ns | 3,762 ns | 2.1× faster |
-| `orm/queryset_build` | 895 ns | 156 ns | 5.7× faster |
-| `orm/compile/sqlite` | 337 ns | 195 ns | 1.7× faster |
-| `orm/compile/postgres` | 358 ns | 199 ns | 1.8× faster |
-| `orm/sqlite_fetch_100_rows` | 18.8 µs | 24.6 µs | 1.3× slower |
-| `orm/get_by_pk` | 1.8 µs | 6.8 µs | 3.8× slower |
+| `routing/static` | 695 ns | 88 ns | 7.9× faster |
+| `routing/path_param` | 852 ns | 162 ns | 5.3× faster |
+| `extract/json_validate_respond` | 2,526 ns | 606 ns | 4.2× faster |
+| `validation/parse_value/valid` | 8,793 ns | 2,509 ns | 3.5× faster |
+| `validation/parse_json/valid` | 12,509 ns | 4,470 ns | 2.8× faster |
+| `validation/parse_value/invalid_20_errors` | 7,806 ns | 3,689 ns | 2.1× faster |
+| `orm/queryset_build` | 895 ns | 151 ns | 5.9× faster |
+| `orm/compile/sqlite` | 337 ns | 193 ns | 1.7× faster |
+| `orm/compile/postgres` | 358 ns | 200 ns | 1.8× faster |
+| `orm/sqlite_fetch_100_rows` | 20.0 µs | 17.5 µs | 1.1× faster |
+| `orm/get_by_pk` | 1.75 µs | 1.46 µs | 1.2× faster |
 
-For `get_by_pk`, the same lookup written as plain SQL takes 3.8 µs in Blood
-and 0.33 µs with `rusqlite` in Rust.
+## Two ways to reach SQLite
+
+Hematite first used Blood's `sql.sqlite` adapter, and every database workload
+was 15 to 52 % slower than in Siderite. The engine under it, `bsqlite`, was not
+the reason. These are single statements on a file in WAL mode, one core:
+
+| Statement | C SQLite 3.45.1 | `bsqlite` directly | Through `sql.sqlite` |
+|---|---|---|---|
+| Select by key | 0.94 µs | 0.91 µs | 9.0 µs |
+| Select 20 rows | 2.8 µs | 6.3 to 8.4 µs | 16.8 µs |
+| Insert, `RETURNING` | 11 µs | 14 to 15 µs | 23.5 µs |
+
+For every query the adapter reads the column names again, converts each cell
+twice and builds an index of the columns. `hematite.sqlite` skips that: it
+keeps prepared statements and decodes rows by position.
+
+| HTTP workload | Through `sql.sqlite` | `hematite.sqlite` |
+|---|---|---|
+| `GET /todos` | 29,200 req/s | 38,589 req/s |
+| `GET /todos/1` | 39,360 req/s | 83,403 req/s |
+| `POST /todos` (`NORMAL`) | 20,345 req/s | 26,731 req/s |
+| `POST /todos` (`FULL`) | 6,533 req/s | 7,915 req/s |
 
 ## What to keep in mind
 
@@ -72,7 +93,7 @@ and 0.33 µs with `rusqlite` in Rust.
   reports the median of 50 samples.
 - **Overflow checks** stay on in Blood release builds and are off in Rust's.
 - **SQLite engines differ:** `bsqlite` 0.0.23 against the C library through
-  `rusqlite`. Both used WAL and ten readers.
+  `rusqlite`. Both used WAL.
 
 ## Environment
 

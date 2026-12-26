@@ -1,0 +1,59 @@
+/// The `hematite.orm.Backend` layers of this package.
+namespace hematite.sqlite
+
+/// A database file in write-ahead-log mode, with foreign keys enforced.
+///
+/// One `Open` can be shared by every worker of a server.
+pub layer Open(path: str, options: OpenOptions): hematite.orm.Backend
+    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let store: Store = open_store(path, options)?
+    defer close_store(move store)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+
+    fn fetch(access: hematite.orm.Access, text: str, params: [sql.Val])
+        -> hematite.orm.Cells fails { sql.Error } {
+        match access {
+            .Read => read(store, text, params)?,
+            .Write => write(store, text, params)?.0,
+        }
+    }
+
+    fn execute(text: str, params: [sql.Val]) -> i64 fails { sql.Error } {
+        write(store, text, params)?.1
+    }
+
+    fn script(text: str) fails { sql.Error } { run_script(store, text)? }
+}
+
+/// A new database in memory, with foreign keys enforced.
+pub layer Memory: hematite.orm.Backend needs { std.sys.Clock }
+    fails { sql.Error } {
+    let store: Store = open_memory_store()?
+    defer close_memory_store(move store)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+
+    fn fetch(access: hematite.orm.Access, text: str, params: [sql.Val])
+        -> hematite.orm.Cells fails { sql.Error } {
+        provide { std.sys.Fs.Empty } { write(store, text, params)?.0 }
+    }
+
+    fn execute(text: str, params: [sql.Val]) -> i64 fails { sql.Error } {
+        provide { std.sys.Fs.Empty } { write(store, text, params)?.1 }
+    }
+
+    fn script(text: str) fails { sql.Error } {
+        provide { std.sys.Fs.Empty } { run_script(store, text)? }
+    }
+}
+
+/// Opens a store that never touches the file system.
+priv fn open_memory_store() -> Store fails { sql.Error } {
+    provide { std.sys.Fs.Empty } { open_store("", OpenOptions {})? }
+}
+
+/// Closes a store from [[open_memory_store]].
+priv fn close_memory_store(move store: Store) {
+    provide { std.sys.Fs.Empty } { close_store(move store) }
+}
