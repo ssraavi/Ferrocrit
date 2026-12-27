@@ -38,6 +38,26 @@ test "problems name the location and code" {
     }
 }
 
+test "half a surrogate pair is refused and a whole one is kept" {
+    provide { Hello, ferro.core.Adapter } {
+        for bad in [
+            r#"{"message":"\ud800"}"#,
+            r#"{"message":"a\uDC00b"}"#,
+            r#"{"message":"\ude00\ud83d"}"#,
+            r#"{"message":"hi","\ud800":1}"#,
+        ] {
+            let refused = post(bad)
+            assert refused.status == 422
+            assert body_of(refused).contains("json_invalid")
+        }
+        let whole = post(r#"{"message":"\ud83d\ude00"}"#)
+        assert whole.status == 200
+        assert body_of(whole) == r#"{"message":"😀"}"#
+        // An escaped backslash before `ud800` is ordinary text.
+        assert post(r#"{"message":"\\ud800"}"#).status == 200
+    }
+}
+
 test "unmatched requests answer 404 and 405" {
     provide { Hello, ferro.core.Adapter } {
         let missing = http.call(.Get, "/nope")

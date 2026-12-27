@@ -39,7 +39,7 @@ pub fn json_body<T: ferro.validation.Validate>(req: http.Request) -> T
             "Expected request with `Content-Type: application/json`",
         )
     }
-    let input = std.json.Value.parse_bytes(req.body_bytes()) catch {
+    let input = parse_strict(req.body_bytes()) catch {
         problem => fail ApiError.invalid(
             "body",
             "json_invalid",
@@ -47,6 +47,32 @@ pub fn json_body<T: ferro.validation.Validate>(req: http.Request) -> T
         ),
     }
     validated<T>(input, ferro.validation.Context.for_json("body"))?
+}
+
+/// Parses JSON, refusing half of a surrogate pair such as `"\ud800"`.
+///
+/// The parser alone would replace it with U+FFFD and change the client's
+/// text. Only bodies that may contain one are checked a second time.
+///
+/// Args:
+///     body: The JSON text.
+///
+/// Returns:
+///     The parsed value.
+priv fn parse_strict(body: [u8]) -> std.json.Value fails { std.json.Bad } {
+    let value = std.json.Value.parse_bytes(body)?
+    if has_surrogate_escape(body) {
+        let options = std.json.ParseOptions { surrogates: .Reject }
+        let _ = std.json.Doc.parse_bytes_with(body, options)?
+    }
+    value
+}
+
+/// Returns whether a body may contain an escape from U+D800 to U+DFFF.
+priv fn has_surrogate_escape(body: [u8]) -> bool {
+    let size = body.len()
+    std.bytes.find(body, 0, size, b"\\ud") < size
+        || std.bytes.find(body, 0, size, b"\\uD") < size
 }
 
 /// Returns whether a `Content-Type` is JSON or a `+json` subtype.

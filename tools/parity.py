@@ -84,6 +84,8 @@ BAD_JSON = [
     Case("POST", "/echo", "{"),
     Case("POST", "/echo", ""),
     Case("POST", "/echo", '{"message":"hi"} x'),
+    Case("POST", "/echo", r'{"message":"\ud800"}'),
+    Case("POST", "/echo", r'{"message":"\ude00\ud83d"}'),
 ]
 
 TODO = [

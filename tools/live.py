@@ -377,7 +377,7 @@ def main():
     with Server(program) as server:
         login = check_requests(server)
         peer = check_sockets(server, login)
-    goodbye = [peer.receive() for _ in range(1)][0]
+    goodbye = peer.receive()
     check("sockets hear the end", goodbye[:1] == (8,), goodbye)
     check("jobs are run", server.log.count("Job notify") == 26)
     check("requests are logged", "POST /login 200" in server.log)

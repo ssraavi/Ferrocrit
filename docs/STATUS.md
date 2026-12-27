@@ -63,8 +63,6 @@ HTTP/2 with real clients on Linux.
 - **`icontains` ignores case for A to Z only** on SQLite.
 - **Bodies over 2 MiB** are answered with 413 in plain text, not a problem
   document, because `pkg/http` refuses them before the application runs.
-- **Invalid Unicode in JSON is replaced.** A lone surrogate such as
-  `"\ud800"` becomes U+FFFD instead of an error.
 - **HTTP/1.0 connections close after each response,** even when the client
   asks to keep them open.
 - **SQLite is Blood's `bsqlite`,** not the C library. Read its

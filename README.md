@@ -43,6 +43,7 @@ You need Blood 0.0.24 and Clang 16 or newer.
 [Install Blood](https://github.com/anomalyco/blood#get-started), then:
 
 ```sh
+blood pkg fetch
 blood run examples.hello_world.main
 curl 'http://127.0.0.1:8000/hello/world?shout=yes'
 ```
