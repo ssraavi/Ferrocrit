@@ -43,6 +43,7 @@ priv fn run_checks() -> u8 needs { ferro.orm.Backend, std.sys.Stdio } {
     reset()
     if !report("schema", try check_schema()) { failed += 1 }
     reset()
+    if !report("raw queries", try check_raw_queries()) { failed += 1 }
     failed
 }
 
@@ -95,7 +96,20 @@ priv fn check_mysql(url: str) -> u8
         std.sys.Stdio,
     }
     fails { sql.Error } {
-    provide { ferro.mysql.Open(mysql_config(url)?) } { run_checks() }
+    provide { ferro.mysql.Open(mysql_config(url)?) } {
+        let failed = run_checks()
+        if !report("mysql", try check_mysql_rows()) { failed += 1 }
+        failed
+    }
+}
+
+/// Returns the password in a URL, where special characters are escaped.
+priv fn password_of(url: std.url.Url) -> str fails { sql.Error } {
+    let password = ""
+    std.url.decode_component(url.password(), mut password) catch {
+        _ => fail sql.Error.Usage,
+    }
+    password
 }
 
 /// Connects to MongoDB with a `mongodb://` URL.
@@ -113,7 +127,7 @@ priv fn check_mongo_server(text: str) -> u8
         host: url.host.clone(),
         port: url.port ?? 27017,
         user: url.username().to_owned(),
-        password: url.password().to_owned(),
+        password: password_of(url)?,
         database: url.path.replace("/", ""),
     }
     provide { ferro.mongo.Open(config) } {
@@ -136,7 +150,7 @@ priv fn mysql_config(text: str) -> ferro.mysql.Config
         host: url.host.clone(),
         port: url.port ?? 3306,
         user: url.username().to_owned(),
-        password: url.password().to_owned(),
+        password: password_of(url)?,
         database: url.path.replace("/", ""),
         allow_key_retrieval: (url.query ?? "") == "keys=yes",
     }

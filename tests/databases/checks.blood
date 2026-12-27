@@ -309,3 +309,40 @@ priv fn check_schema() needs { ferro.orm.Backend }
         .create(Author { name: "Ann" })
     assert twice is .Err(.Database(.UniqueViolation))
 }
+
+/// Fetches the only number that a hand-written query returns.
+priv fn fetch_number(text: str) -> i64 needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    try {
+        let cells = ferro.orm.Backend.fetch(.Read, text, [])?
+        assert cells.row_count() == 1
+        cells.next<i64>()?
+    } catch { problem => fail ferro.orm.Error.Database(problem) }
+}
+
+/// Checks that queries return their rows however they are written.
+priv fn check_raw_queries() needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    for text in [
+        "SELECT 7",
+        "select 7",
+        " \n SELECT 7",
+        "WITH x AS (SELECT 7 AS n) SELECT n FROM x",
+    ] { assert fetch_number(text)? == 7 }
+}
+
+/// Checks statements that only MySQL has.
+priv fn check_mysql_rows() needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    assert fetch_number("(select 7)")? == 7
+    // Rows of statements that do not start like a query are never lost.
+    assert (try fetch_number("/* why */ SELECT 7"))
+        is .Err(.Database(.Usage))
+    assert fetch_number("SELECT 7")? == 7
+    seed_blog()?
+    // Migrations may run statements whose rows nobody wants.
+    let _ = ferro.orm.Backend.execute("ANALYZE TABLE posts", []) catch {
+        problem => fail ferro.orm.Error.Database(problem),
+    }
+    reset()
+}

@@ -30,7 +30,7 @@ pub layer Open(config: Config): ferro.orm.Backend
 
     fn fetch(_access: ferro.orm.Access, text: str, params: [sql.Val])
         -> ferro.orm.Cells fails { sql.Error } {
-        run_pooled(store, text, params)?.cells
+        rows_of(run_pooled(store, text, params)?)?
     }
 
     fn execute(text: str, params: [sql.Val]) -> i64 fails { sql.Error } {
@@ -56,7 +56,7 @@ pub layer Open(config: Config): ferro.orm.Backend
 
     fn fetch_in(tx: u64, text: str, params: [sql.Val]) -> ferro.orm.Cells
         fails { sql.Error } {
-        run_held(store, tx, text, params)?.cells
+        rows_of(run_held(store, tx, text, params)?)?
     }
 
     fn execute_in(tx: u64, text: str, params: [sql.Val]) -> i64

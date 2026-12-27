@@ -29,6 +29,12 @@ test "queries follow foreign keys" {
     provide { std.sys.Clock.Live, ferro.sqlite.Memory } { check_relations()? }
 }
 
+test "hand-written queries return their rows" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+        check_raw_queries()?
+    }
+}
+
 test "updates and deletes through a join affect only the main table" {
     provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
         seed_blog()?

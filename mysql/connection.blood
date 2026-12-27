@@ -61,6 +61,18 @@ priv struct Outcome {
     priv cells: ferro.orm.Cells,
     priv changes: i64,
     priv generated: i64,
+    /// Whether the statement returned rows that were not read.
+    priv unread: bool,
+}
+
+/// Returns the rows of a statement.
+///
+/// Fails with `Usage` when there were rows that [[run]] did not expect;
+/// an empty answer would hide them.
+priv fn rows_of(move outcome: Outcome) -> ferro.orm.Cells
+    fails { sql.Error } {
+    if outcome.unread { fail sql.Error.Usage }
+    outcome.cells
 }
 
 /// A column of a result.
@@ -333,6 +345,31 @@ priv fn Connection.command(mut connection: Connection, code: u8, body: [u8])
     connection.send(message.view_of())?
 }
 
+/// First words of the statements that return rows.
+priv const ROW_VERBS: [str; 9] = [
+    "SELECT", "WITH", "SHOW", "TABLE", "VALUES", "EXPLAIN", "DESCRIBE",
+    "DESC", "CHECK",
+]
+
+/// Returns whether a statement returns rows, going by its first word.
+priv fn returns_rows(text: str) -> bool {
+    // A query may stand in parentheses.
+    let bytes: [u8] = text
+    let start: u64 = 0
+    while start < bytes.len()
+        && (bytes[start] == '(' || std.text.is_ascii_space(bytes[start])) {
+        start += 1
+    }
+    let end = start
+    while end < bytes.len() && std.text.is_ascii_alnum(bytes[end]) {
+        end += 1
+    }
+    for verb in ROW_VERBS {
+        if text[start..end].eq_ignore_ascii_case(verb) { return true }
+    }
+    false
+}
+
 /// Runs a statement.
 ///
 /// Args:
@@ -344,7 +381,7 @@ priv fn Connection.command(mut connection: Connection, code: u8, body: [u8])
 ///     Its rows, or how many rows it changed.
 priv fn run(mut connection: Connection, text: str, params: [sql.Val])
     -> Outcome needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
-    if params.len() == 0 && !text.starts_with("SELECT") {
+    if params.len() == 0 && !returns_rows(text) {
         // The server cannot prepare statements such as `BEGIN`.
         connection.command(0x03, text)?
         return read_outcome(mut connection, false)?
@@ -456,6 +493,7 @@ priv fn read_outcome(mut connection: Connection, binary: bool) -> Outcome
             cells: ferro.orm.Cells.new(0, []),
             changes: changes.to_i64(),
             generated: generated.to_i64(),
+            unread: false,
         }
     }
     let count = read_length(mut head)?
@@ -463,6 +501,7 @@ priv fn read_outcome(mut connection: Connection, binary: bool) -> Outcome
     for _ in 0..count { columns.push(read_column(connection.receive()?)?) }
     let _ = connection.receive()?
     let values: Vec<sql.Val> = []
+    let unread = false
     let failure: Option<sql.Error> = .None
     loop {
         let message = connection.receive()?
@@ -472,7 +511,11 @@ priv fn read_outcome(mut connection: Connection, binary: bool) -> Outcome
         if first == 0xFE && message.left() < 9 { break }
         // Every row is received even after a problem, so that the
         // connection stays in step.
-        if !binary || failure is .Some(_) { continue }
+        if failure is .Some(_) { continue }
+        if !binary {
+            unread = true
+            continue
+        }
         let row = try read_row(mut message, columns, mut values)
         if row is .Err(problem) { failure = .Some(problem) }
     }
@@ -481,6 +524,7 @@ priv fn read_outcome(mut connection: Connection, binary: bool) -> Outcome
         cells: ferro.orm.Cells.new(count, move values),
         changes: 0,
         generated: 0,
+        unread,
     }
 }
 
@@ -611,4 +655,13 @@ priv fn read_time(mut message: ferro.wire.Reader) -> str
         push_digits(mut out, decode(try message.unsigned(4))?, 6)
     }
     out
+}
+
+test "queries are recognized by their first word" {
+    for text in ["SELECT 1", "select 1", " \n(select 1)", "With x AS ("] {
+        assert returns_rows(text)
+    }
+    for text in ["", "BEGIN", "SELECTED", "INSERT INTO t SELECT 1", "("] {
+        assert !returns_rows(text)
+    }
 }
