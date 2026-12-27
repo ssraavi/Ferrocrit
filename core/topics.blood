@@ -1,0 +1,157 @@
+/// Events that reach WebSocket and server-sent event clients of every
+/// worker.
+namespace ferro.core
+
+/// One event for the clients of a topic.
+@derive(std.Json, Eq, Show)
+pub struct Event {
+    /// Name of the event, for `addEventListener`; empty for `message`.
+    pub name: str = "",
+    /// Id that a client sends back as `Last-Event-ID`; empty for none.
+    pub id: str = "",
+    pub data: str,
+}
+
+/// Passes events to the workers.
+pub service Topics default Topics.None {
+    /// Sends an event to every client of a topic, on all workers of this
+    /// process.
+    ///
+    /// It never waits for clients. A worker that falls far behind loses
+    /// events.
+    fn publish(topic: str, event: Event)
+    /// Registers a worker. `serve` calls it.
+    ///
+    /// Args:
+    ///     waker: Woken when there are events.
+    ///
+    /// Returns:
+    ///     Number of the worker for [[Topics.collect]].
+    fn join(move waker: std.sys.Waker) -> u64
+    /// Takes the events that arrived for a worker.
+    fn collect(worker: u64) -> Vec<(str, Event)>
+    /// Removes a worker.
+    fn leave(worker: u64)
+}
+
+/// Drops every event. It applies when an application provides no topics.
+pub layer Topics.None: Topics {
+    fn publish(_topic: str, _event: Event) {}
+    fn join(move waker: std.sys.Waker) -> u64 {
+        waker.release()
+        0
+    }
+    fn collect(_worker: u64) -> Vec<(str, Event)> { [] }
+    fn leave(_worker: u64) {}
+}
+
+/// Most events that wait for one worker.
+priv const MAX_WAITING: u64 = 65_536
+
+/// Events on their way to one worker.
+priv linear struct Outlet {
+    priv worker: u64,
+    priv waiting: Vec<(str, Event)>,
+    priv waker: std.sys.Waker,
+}
+
+/// Every worker, and the number for the next one.
+priv linear struct Outlets {
+    priv open: Vec<Outlet>,
+    priv next: u64,
+}
+
+/// Creates the list of workers.
+priv fn new_outlets() -> std.sync.Mutex<Outlets> {
+    std.sync.Mutex.new(Outlets { open: Vec.new_linear<Outlet>(), next: 0 })
+}
+
+/// Releases the workers that are still registered.
+priv fn close_outlets(move outlets: std.sync.Mutex<Outlets>) {
+    let Outlets { open, .. } = move std.sync.Mutex.into_inner(move outlets)
+    for outlet in move open { close_outlet(move outlet) }
+}
+
+/// Releases one worker.
+priv fn close_outlet(move outlet: Outlet) {
+    let Outlet { waker, .. } = move outlet
+    waker.release()
+}
+
+/// Keeps the events of one process in memory.
+pub layer Topics.Memory: Topics {
+    let outlets: std.sync.Mutex<Outlets> = new_outlets()
+    defer close_outlets(move outlets)
+
+    fn publish(topic: str, event: Event) {
+        // Wakers must not be used while the lock is held.
+        let wakers = outlets.with { mut list => list.deliver(topic, event) }
+        for waker in move wakers {
+            waker.wake()
+            waker.release()
+        }
+    }
+
+    fn join(move waker: std.sys.Waker) -> u64 {
+        outlets.with { mut list => list.join(move waker) }
+    }
+
+    fn collect(worker: u64) -> Vec<(str, Event)> {
+        outlets.with { mut list => list.collect(worker) }
+    }
+
+    fn leave(worker: u64) {
+        let gone = outlets.with { mut list => list.leave(worker) }
+        for outlet in move gone { close_outlet(move outlet) }
+    }
+}
+
+/// Queues an event for every worker and returns the wakers to use.
+priv fn Outlets.deliver(mut list: Outlets, topic: str, event: Event)
+    -> Vec<std.sys.Waker> {
+    let wakers = Vec.new_linear<std.sys.Waker>()
+    for i in 0..list.open.len() {
+        // A worker with waiting events has been woken already.
+        let idle = list.open[i].waiting.is_empty()
+        if list.open[i].waiting.len() >= MAX_WAITING { continue }
+        list.open[i].waiting.push((topic.clone(), event.clone()))
+        if idle { wakers.push_linear(list.open[i].waker.share()) }
+    }
+    wakers
+}
+
+/// Adds a worker.
+priv fn Outlets.join(mut list: Outlets, move waker: std.sys.Waker) -> u64 {
+    let worker = list.next
+    list.next += 1
+    list.open.push_linear(Outlet { worker, waiting: [], waker: move waker })
+    worker
+}
+
+/// Takes the events of a worker.
+priv fn Outlets.collect(mut list: Outlets, worker: u64)
+    -> Vec<(str, Event)> {
+    for i in 0..list.open.len() {
+        if list.open[i].worker == worker {
+            return std.mem.replace(mut list.open[i].waiting, [])
+        }
+    }
+    []
+}
+
+/// Removes a worker and returns it, for releasing outside of the lock.
+priv fn Outlets.leave(mut list: Outlets, worker: u64) -> Vec<Outlet> {
+    let kept = Vec.new_linear<Outlet>()
+    let gone = Vec.new_linear<Outlet>()
+    let open = std.mem.replace(mut list.open, Vec.new_linear<Outlet>())
+    for outlet in move open {
+        if outlet.worker == worker {
+            gone.push_linear(move outlet)
+        } else {
+            kept.push_linear(move outlet)
+        }
+    }
+    let empty = std.mem.replace(mut list.open, move kept)
+    for outlet in move empty { close_outlet(move outlet) }
+    gone
+}

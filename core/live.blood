@@ -1,0 +1,501 @@
+/// Runs the WebSockets of one worker, next to its event loop.
+namespace ferro.core
+
+/// Largest message accepted from a client.
+pub const MAX_MESSAGE: u64 = 1_048_576
+
+/// Output that may wait for a slow client before it is disconnected.
+priv const MAX_OUTPUT: u64 = 4_194_304
+
+/// How often quiet sockets are checked, in nanoseconds.
+priv const CHECK_NS: u64 = 10_000_000_000
+
+/// Quiet time after which a client is asked whether it is still there.
+priv const PING_NS: u64 = 30_000_000_000
+
+/// Quiet time after which a client is given up.
+priv const LOST_NS: u64 = 75_000_000_000
+
+/// Time that a client has to read the end of a closed connection.
+priv const LINGER_NS: u64 = 5_000_000_000
+
+/// Most topics that event streams of one worker follow at once.
+priv const MAX_TOPICS: u64 = 65_536
+
+/// Token of the waker; sockets use their slot plus one.
+priv const WAKER: std.sys.Token = std.sys.Token { raw: 0 }
+
+/// A socket whose handshake response has been sent.
+priv linear struct Arrival {
+    priv fd: std.os.Fd,
+    /// Bytes that came right after the handshake.
+    priv input: std.bytes.Bytes,
+    priv socket: Socket,
+}
+
+/// Hands new sockets from the event loop to [[run_live]].
+priv struct Desk {
+    /// Accepted sockets by connection slot, until their response is sent.
+    priv accepted: std.sync.Mutex<Map<u32, Socket>>,
+    priv arrivals: std.sync.Mutex<Vec<Arrival>>,
+    priv waker: std.sys.Waker,
+    priv stopping: std.sync.Atomic<bool>,
+}
+
+/// Creates a desk that wakes the poller of `waker`.
+priv fn new_desk(move waker: std.sys.Waker) -> Desk {
+    Desk {
+        accepted: std.sync.Mutex.new(Map.new<u32, Socket>()),
+        arrivals: std.sync.Mutex.new(Vec.new_linear<Arrival>()),
+        waker,
+        stopping: std.sync.Atomic.new(false),
+    }
+}
+
+/// Closes a desk and the sockets that nobody took.
+priv fn close_desk(move desk: Desk) needs { std.sys.Net } {
+    let Desk { accepted, arrivals, waker, .. } = move desk
+    let _ = std.sync.Mutex.into_inner(move accepted)
+    for arrival in move std.sync.Mutex.into_inner(move arrivals) {
+        let Arrival { fd, .. } = move arrival
+        std.sys.Net.close_quiet(move fd)
+    }
+    waker.release()
+}
+
+/// Takes over a connection whose handshake response has been sent.
+priv fn take_over(desk: Desk, slot: u32, move conn: http.DetachedConn)
+    -> Option<http.DetachedConn> {
+    let socket = desk.accepted.with { mut map => map.remove(slot) }
+        ?? return .Some(move conn)
+    let (fd, input) = conn.into_fd()
+    let arrival = Arrival { fd: move fd, input, socket }
+    desk.arrivals.with { mut list => list.push_linear(move arrival) }
+    desk.waker.wake()
+    .None
+}
+
+/// Makes [[run_live]] end.
+priv fn stop_desk(desk: Desk) {
+    desk.stopping.store(true, .Release)
+    desk.waker.wake()
+}
+
+/// A connected client.
+priv linear struct Peer {
+    priv fd: std.os.Fd,
+    priv input: std.bytes.Bytes,
+    /// Start of a message that comes in several frames.
+    priv partial: std.bytes.Bytes,
+    /// Opcode of that message; 0 for none.
+    priv opcode: u8,
+    priv socket: Socket,
+    /// Whether the poller also waits for room to write.
+    priv blocked: bool,
+    /// Whether the connection has ended.
+    priv ended: bool,
+    /// When the client was heard last, in nanoseconds.
+    priv heard: u64,
+    /// When the server started to close, or 0.
+    priv closed_at: u64,
+}
+
+/// The sockets of one worker.
+priv linear struct Hall {
+    priv poller: std.sys.Poller,
+    priv peers: Vec<Option<Peer>>,
+    priv free: Vec<u64>,
+    /// Slots of the sockets that follow each topic.
+    priv followers: Map<str, Vec<u64>>,
+}
+
+/// Serves the sockets of one worker until its desk stops.
+///
+/// Args:
+///     desk: Where new sockets arrive.
+///     pollers: Holds the poller that the desk's waker belongs to.
+///     worker: Number of the worker at [[Topics]].
+priv fn run_live(
+    desk: Desk,
+    pollers: std.sync.Channel<std.sys.Poller>,
+    worker: u64,
+)
+    needs {
+        App,
+        Topics,
+        http.SseHub,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+    } {
+    match move (try pollers.recv()) {
+        .Ok(poller) => run_hall(desk, move poller, worker),
+        .Err(_) => {}
+    }
+}
+
+/// Serves sockets with a poller, and closes it at the end.
+priv fn run_hall(desk: Desk, move poller: std.sys.Poller, worker: u64)
+    needs {
+        App,
+        Topics,
+        http.SseHub,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+    } {
+    let hall = Hall {
+        poller,
+        peers: Vec.new_linear<Option<Peer>>(),
+        free: [],
+        followers: Map.new<str, Vec<u64>>(),
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let checked = std.sys.Clock.now()
+    while !desk.stopping.load(.Acquire) {
+        events.clear()
+        let limit: Option<u64> = .Some(CHECK_NS)
+        std.sys.Poll.wait(mut hall.poller, mut events, limit) ?? break
+        for event in events {
+            if event.token.raw != WAKER.raw {
+                hall.serve(event.token.raw - 1, event)
+            }
+        }
+        hall.pass_on(worker)
+        let empty = Vec.new_linear<Arrival>()
+        let arrivals = desk.arrivals.with { mut list =>
+            std.mem.replace(mut list, move empty)
+        }
+        for arrival in move arrivals { hall.admit(move arrival) }
+        let now = std.sys.Clock.now()
+        if now - checked >= CHECK_NS {
+            checked = now
+            hall.check(now)
+        }
+    }
+    hall.close()
+}
+
+/// Sends the published events to event streams and sockets.
+priv fn Hall.pass_on(mut hall: Hall, worker: u64)
+    needs {
+        App,
+        Topics,
+        http.SseHub,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+    } {
+    let touched: Set<u64> = Set.new()
+    for (topic, event) in Topics.collect(worker) {
+        let Event { name, id, data } = event.clone()
+        let slots = hall.followers.get_cloned(topic) ?? []
+        for slot in slots {
+            if hall.take(slot) is .Some(peer) {
+                peer.socket.send(event.data)
+                hall.put(slot, move peer)
+            }
+            touched.insert(slot)
+        }
+        let _ = http.SseHub.publish(
+            topic,
+            http.SseFrame { event: name, id, data },
+        )
+    }
+    for slot in touched.items_view() { hall.settle(slot) }
+}
+
+/// Starts to serve a new socket.
+priv fn Hall.admit(mut hall: Hall, move arrival: Arrival)
+    needs { App, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let Arrival { fd, input, socket } = move arrival
+    let slot = hall.free.pop() ?? hall.peers.len()
+    let watched = try watch_peer(mut hall.poller, fd, slot)
+    if watched is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        if slot < hall.peers.len() { hall.free.push(slot) }
+        return
+    }
+    App.on_socket(mut socket, .Opened)
+    let peer = Peer {
+        fd: move fd,
+        input,
+        partial: std.bytes.Bytes.new(),
+        opcode: 0,
+        socket,
+        blocked: false,
+        ended: false,
+        heard: std.sys.Clock.now(),
+        closed_at: 0,
+    }
+    peer.read_frames()
+    if slot == hall.peers.len() {
+        hall.peers.push_linear(.Some(move peer))
+    } else {
+        hall.put(slot, move peer)
+    }
+    hall.settle(slot)
+}
+
+/// Makes a socket non-blocking and waits for its input.
+priv fn watch_peer(mut poller: std.sys.Poller, fd: std.os.Fd, slot: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: slot + 1 },
+        std.sys.Interest.of(.Readable),
+    )?
+}
+
+/// Closes a connection.
+priv fn close_peer(move peer: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move peer
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Takes a socket out of its slot, to change it.
+priv fn Hall.take(mut hall: Hall, slot: u64) -> Option<Peer> {
+    if slot >= hall.peers.len() { return .None }
+    std.mem.replace(mut hall.peers[slot], .None)
+}
+
+/// Puts a socket into its empty slot.
+priv fn Hall.put(mut hall: Hall, slot: u64, move peer: Peer)
+    needs { std.sys.Net } {
+    match move std.mem.replace(mut hall.peers[slot], .Some(move peer)) {
+        .Some(old) => close_peer(move old),
+        .None => {}
+    }
+}
+
+/// Reads what a client sent and answers it.
+priv fn Hall.serve(mut hall: Hall, slot: u64, event: std.sys.PollEvent)
+    needs { App, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if hall.take(slot) is .Some(peer) {
+        if event.readable || event.hangup || event.error {
+            peer.receive()
+        }
+        hall.put(slot, move peer)
+        hall.settle(slot)
+    }
+}
+
+/// Sends waiting output, updates the topics and removes an ended socket.
+priv fn Hall.settle(mut hall: Hall, slot: u64)
+    needs { App, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if hall.take(slot) is .Some(peer) {
+        let was_blocked = peer.blocked
+        peer.flush()
+        if peer.socket.closing && peer.closed_at == 0 {
+            peer.closed_at = std.sys.Clock.now()
+        }
+        for (topic, joins) in peer.socket.changes {
+            hall.follow(slot, topic, joins)
+        }
+        peer.socket.changes = []
+        if peer.blocked != was_blocked {
+            peer.wait_for_room(mut hall.poller, slot)
+        }
+        if peer.ended {
+            hall.remove(slot, move peer)
+        } else {
+            hall.put(slot, move peer)
+        }
+    }
+}
+
+/// Adds a socket to a topic or removes it.
+priv fn Hall.follow(mut hall: Hall, slot: u64, topic: str, joins: bool) {
+    let slots = hall.followers.remove(topic) ?? []
+    let kept: Vec<u64> = []
+    for other in slots {
+        if other != slot { kept.push(other) }
+    }
+    if joins { kept.push(slot) }
+    if !kept.is_empty() { let _ = hall.followers.insert(topic.clone(), kept) }
+}
+
+/// Waits until the client can take more output while some is waiting.
+priv fn Peer.wait_for_room(
+    mut peer: Peer,
+    mut poller: std.sys.Poller,
+    slot: u64,
+) needs { std.sys.Poll } {
+    let interest = std.sys.Interest.of(.Readable)
+    if peer.blocked { interest = interest.with(.Writable) }
+    let changed = try std.sys.Poll.modify_fd(
+        mut poller,
+        peer.fd.borrow(),
+        std.sys.Token { raw: slot + 1 },
+        interest,
+    )
+    if changed is .Err(_) { peer.ended = true }
+}
+
+/// Tells the application about the end of a socket and frees its slot.
+priv fn Hall.remove(mut hall: Hall, slot: u64, move peer: Peer)
+    needs { App, std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister_fd(mut hall.poller, peer.fd.borrow()) ?? ()
+    for topic in peer.socket.topics { hall.follow(slot, topic, false) }
+    App.on_socket(mut peer.socket, .Closed)
+    close_peer(move peer)
+    hall.free.push(slot)
+}
+
+/// Pings quiet clients and gives up the ones that do not answer.
+priv fn Hall.check(mut hall: Hall, now: u64)
+    needs { App, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    for slot in 0..hall.peers.len() {
+        if hall.take(slot) is .Some(peer) {
+            let quiet = now - peer.heard
+            let lingers = peer.closed_at > 0
+                && now - peer.closed_at > LINGER_NS
+            if quiet > LOST_NS || lingers {
+                peer.ended = true
+            } else if quiet > PING_NS {
+                push_frame(mut peer.socket, http.WS_OPCODE_PING, "")
+            }
+            hall.put(slot, move peer)
+            hall.settle(slot)
+        }
+    }
+}
+
+/// Says goodbye to every client and closes the poller.
+priv fn Hall.close(move hall: Hall)
+    needs { App, std.sys.Net, std.sys.Poll } {
+    let Hall { poller, peers, .. } = move hall
+    for slot in move peers {
+        match move slot {
+            .Some(peer) => {
+                peer.socket.close(1001, "The server stops.")
+                peer.flush()
+                App.on_socket(mut peer.socket, .Closed)
+                close_peer(move peer)
+            }
+            .None => {}
+        }
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Reads once from a client and handles the complete frames.
+priv fn Peer.receive(mut peer: Peer)
+    needs { App, std.sys.Clock, std.sys.Net } {
+    match (try std.sys.Net.recv_upto(peer.fd, mut peer.input, 65_536)) {
+        .Ok(0) => peer.ended = true,
+        .Ok(_) => {
+            peer.heard = std.sys.Clock.now()
+            peer.read_frames()
+        }
+        .Err(problem) => {
+            if !(problem.kind is .WouldBlock) { peer.ended = true }
+        }
+    }
+}
+
+/// Handles every complete frame that has been received.
+priv fn Peer.read_frames(mut peer: Peer) needs { App } {
+    let at: u64 = 0
+    while !peer.socket.closing {
+        let input = peer.input.view_of()
+        let rest = input[at..]
+        match http.ws_decode_frame(rest, MAX_MESSAGE) {
+            .Incomplete => break,
+            .TooLarge { .. } => peer.socket.close(1009, "Too large."),
+            .Malformed => peer.socket.close(1002, "Malformed frame."),
+            .Frame { frame, consumed } => {
+                at += consumed
+                if frame.masked {
+                    peer.take_frame(frame)
+                } else {
+                    peer.socket.close(1002, "Frames must be masked.")
+                }
+            }
+        }
+    }
+    if peer.socket.closing {
+        peer.input.clear()
+    } else if at > 0 {
+        peer.input.consume(at)
+    }
+}
+
+/// Handles one frame.
+priv fn Peer.take_frame(mut peer: Peer, frame: http.WsFrame) needs { App } {
+    let data = frame.payload.view_of()
+    let control = frame.opcode >= http.WS_OPCODE_CLOSE
+    if control && (!frame.fin || data.len() > 125) {
+        return peer.socket.close(1002, "Malformed control frame.")
+    }
+    if frame.opcode == http.WS_OPCODE_PING {
+        return push_frame(mut peer.socket, http.WS_OPCODE_PONG, data)
+    }
+    if frame.opcode == http.WS_OPCODE_PONG { return }
+    if frame.opcode == http.WS_OPCODE_CLOSE {
+        // The answer repeats the client's code, if there is one.
+        let size = if data.len() < 2 { 0 } else { 2 }
+        push_frame(mut peer.socket, http.WS_OPCODE_CLOSE, data[0..size])
+        peer.socket.closing = true
+        return
+    }
+    let continues = frame.opcode == http.WS_OPCODE_CONTINUATION
+    if continues != (peer.opcode != 0) {
+        return peer.socket.close(1002, "Unexpected frame.")
+    }
+    if !continues { peer.opcode = frame.opcode }
+    if peer.partial.len() + data.len() > MAX_MESSAGE {
+        return peer.socket.close(1009, "Too large.")
+    }
+    peer.partial.push_bytes(data)
+    if frame.fin { peer.finish_message() }
+}
+
+/// Passes a complete message to the application.
+priv fn Peer.finish_message(mut peer: Peer) needs { App } {
+    let is_text = peer.opcode == http.WS_OPCODE_TEXT
+    let message = std.mem.replace(
+        mut peer.partial,
+        std.bytes.Bytes.new(),
+    )
+    peer.opcode = 0
+    if is_text {
+        let text = std.bytes.to_str(message.view_of())
+            ?? return peer.socket.close(1007, "Text must be UTF-8.")
+        App.on_socket(mut peer.socket, .Text(text))
+    } else {
+        let data: Vec<u8> = Vec.with_capacity(message.len())
+        data.push_bytes(message.view_of())
+        App.on_socket(mut peer.socket, .Binary(data))
+    }
+}
+
+/// Sends as much waiting output as the client takes.
+priv fn Peer.flush(mut peer: Peer) needs { std.sys.Net } {
+    let size = peer.socket.output.len()
+    while peer.socket.sent < size && !peer.ended {
+        match (try std.sys.Net.send_from(
+            peer.fd,
+            peer.socket.output,
+            peer.socket.sent,
+        )) {
+            .Ok(count) => peer.socket.sent += count,
+            .Err(problem) => {
+                if problem.kind is .WouldBlock { break }
+                peer.ended = true
+            }
+        }
+    }
+    peer.blocked = peer.socket.sent < size
+    if size - peer.socket.sent > MAX_OUTPUT { peer.ended = true }
+    if !peer.blocked {
+        peer.socket.output.clear()
+        peer.socket.sent = 0
+        // The client closes first; it has LINGER_NS to do so.
+        if peer.socket.closing && peer.closed_at == 0 {
+            std.sys.Net.shutdown_write(peer.fd) ?? ()
+        }
+    }
+}

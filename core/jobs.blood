@@ -1,0 +1,72 @@
+/// Work that runs after the response has been sent.
+namespace ferro.core
+
+/// One piece of background work.
+@derive(Eq, Show)
+pub struct Job {
+    /// Name that [[App.on_job]] decides by.
+    pub name: str,
+    /// Its input, often JSON.
+    pub payload: str,
+}
+
+/// A queue of background jobs.
+///
+/// Jobs live in memory, so they are lost when the process ends abnormally.
+/// Keep work that must not get lost in a table.
+pub service Jobs default Jobs.None {
+    /// Queues a job without waiting for it.
+    ///
+    /// Args:
+    ///     name: Name of the job.
+    ///     payload: Its input.
+    ///
+    /// Returns:
+    ///     Whether it was queued; false when the queue is full or closed.
+    fn enqueue(name: str, payload: str) -> bool
+    /// Waits for the next job; `.None` once the queue is closed and empty.
+    fn take() -> Option<Job>
+    /// Refuses further jobs. `serve` calls it when it stops.
+    fn close()
+}
+
+/// Refuses every job. It applies when an application provides no queue.
+pub layer Jobs.None: Jobs {
+    fn enqueue(_name: str, _payload: str) -> bool { false }
+    fn take() -> Option<Job> { .None }
+    fn close() {}
+}
+
+/// Keeps up to `capacity` jobs in memory.
+///
+/// [[serve_live]] runs them on `LiveConfig.job_threads` threads, and
+/// finishes the queued ones before it returns.
+pub layer Jobs.Memory(capacity: u64): Jobs {
+    let queue: std.sync.Channel<Job> = new_queue(capacity)
+    defer close_queue(move queue)
+
+    fn enqueue(name: str, payload: str) -> bool {
+        let job = Job { name: name.clone(), payload: payload.clone() }
+        queue.try_send(job) is .Ok(_)
+    }
+
+    fn take() -> Option<Job> { (try queue.recv()).ok() }
+
+    fn close() { queue.close() }
+}
+
+/// Creates a queue.
+priv fn new_queue(capacity: u64) -> std.sync.Channel<Job> {
+    // A capacity of 0 would mean no limit.
+    std.sync.Channel.new<Job>(std.num.max(capacity, 1))
+}
+
+/// Releases a queue and the jobs that nobody ran.
+priv fn close_queue(move queue: std.sync.Channel<Job>) {
+    let _ = std.sync.Channel.into_vec(move queue)
+}
+
+/// Runs jobs until the queue is closed and empty.
+priv fn run_jobs() needs { App, Jobs } {
+    while Jobs.take() is .Some(job) { App.on_job(job) }
+}

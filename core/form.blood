@@ -1,0 +1,267 @@
+/// Forms and file uploads.
+namespace ferro.core
+
+/// Media types of forms.
+pub const URLENCODED: str = "application/x-www-form-urlencoded"
+pub const MULTIPART: str = "multipart/form-data"
+
+/// Most parts read from one body.
+priv const MAX_PARTS: u64 = 1000
+
+/// An uploaded file.
+@derive(Eq, Show)
+pub struct Upload {
+    /// Name of the form field.
+    pub field: str,
+    /// Name that the client gave the file. Never use it as a path.
+    pub filename: str,
+    /// Media type that the client claims.
+    pub content_type: str,
+    pub data: Vec<u8>,
+}
+
+/// The fields and files of a form.
+@derive(Eq, Show)
+pub struct Form {
+    pub fields: Vec<(str, str)>,
+    pub files: Vec<Upload>,
+}
+
+/// Returns the media type of a request, in lower case.
+priv fn media_type(req: http.Request) -> str {
+    let header = req.header("Content-Type") ?? ""
+    let end = header.find(";") ?? header.len()
+    std.text.lower(header[0..end].trim())
+}
+
+/// Reads a form, with or without files.
+///
+/// Args:
+///     req: The request.
+///
+/// Returns:
+///     The form; fails with 415 for another media type and 422 when the
+///     body is damaged.
+pub fn read_form(req: http.Request) -> Form fails { ApiError } {
+    let media = media_type(req)
+    if media == URLENCODED { return read_pairs(req)? }
+    if media == MULTIPART { return read_multipart(req)? }
+    fail ApiError.new(
+        415,
+        "Expected a request with `$URLENCODED` or `$MULTIPART`",
+    )
+}
+
+/// Reads a URL-encoded form.
+priv fn read_pairs(req: http.Request) -> Form fails { ApiError } {
+    let text = std.bytes.to_str(req.body_bytes())
+        ?? fail form_error("the form is not valid UTF-8")
+    let fields = http.parse_query_pairs(text) catch {
+        problem => fail form_error(problem.describe()),
+    }
+    Form { fields, files: [] }
+}
+
+/// Reads a multipart form.
+priv fn read_multipart(req: http.Request) -> Form fails { ApiError } {
+    let header = req.header("Content-Type") ?? ""
+    let boundary = parameter(header, "boundary") ?? ""
+    // RFC 2046 allows 1 to 70 characters.
+    if boundary.is_empty() || boundary.len() > 70 {
+        fail form_error("the boundary is missing")
+    }
+    read_parts(req.body_bytes(), boundary)
+        ?? fail form_error("the multipart body is damaged")
+}
+
+/// Builds the 422 for a damaged form.
+priv fn form_error(message: str) -> ApiError {
+    ApiError.invalid("body", "form_invalid", message)
+}
+
+/// Reads the fields of a form as a validated model.
+///
+/// A repeated field becomes a list. Files are left out; read them with
+/// [[read_form]].
+///
+/// Args:
+///     req: The request.
+///
+/// Returns:
+///     The model; fails with 415 or 422.
+pub fn form<T: ferro.validation.Validate>(req: http.Request) -> T from {}
+    fails { ApiError } {
+    read_form(req)?.model<T>()?
+}
+
+/// Validates the fields of a form.
+pub fn Form.model<T: ferro.validation.Validate>(form: Form) -> T from {}
+    fails { ApiError } {
+    validated<T>(
+        pairs_value(form.fields),
+        ferro.validation.Context.for_text("body"),
+    )?
+}
+
+/// Returns the first file of a field.
+pub fn Form.file(form: Form, field: str) -> Option<Upload> {
+    for upload in form.files {
+        if upload.field == field { return .Some(upload.clone()) }
+    }
+    .None
+}
+
+/// Reads a parameter of a header value, such as `name="x"`.
+priv fn parameter(header: str, name: str) -> Option<str> {
+    let bytes: [u8] = header
+    let at = header.find(";") ?? return .None
+    while at < bytes.len() {
+        at += 1
+        while at < bytes.len() && std.text.is_ascii_space(bytes[at]) {
+            at += 1
+        }
+        let start = at
+        while at < bytes.len() && bytes[at] != '=' && bytes[at] != ';' {
+            at += 1
+        }
+        let key = header[start..at].trim().clone()
+        let value = ""
+        if at < bytes.len() && bytes[at] == '=' {
+            at += 1
+            value = parameter_value(header, mut at)
+        }
+        if key.eq_ignore_ascii_case(name) { return .Some(value) }
+        while at < bytes.len() && bytes[at] != ';' { at += 1 }
+    }
+    .None
+}
+
+/// Reads a plain or quoted parameter value and moves past it.
+priv fn parameter_value(header: str, mut at: u64) -> str {
+    let bytes: [u8] = header
+    if at >= bytes.len() || bytes[at] != '"' {
+        let start = at
+        while at < bytes.len() && bytes[at] != ';' { at += 1 }
+        return header[start..at].trim().clone()
+    }
+    at += 1
+    let out = ""
+    let from = at
+    while at < bytes.len() && bytes[at] != '"' {
+        // Browsers write a quote in a file name as `%22` or `\"`.
+        let escaped = bytes[at] == '\\'
+            && at + 1 < bytes.len()
+            && bytes[at + 1] == '"'
+        if escaped {
+            out.push(header[from..at])
+            at += 1
+            from = at
+        }
+        at += 1
+    }
+    out.push(header[from..at])
+    if at < bytes.len() { at += 1 }
+    out
+}
+
+/// Splits a multipart body into its parts.
+///
+/// Returns:
+///     The form, or `.None` when the body is damaged or cut short.
+priv fn read_parts(body: [u8], boundary: str) -> Option<Form> {
+    let form = Form { fields: [], files: [] }
+    let mark = "--$boundary"
+    let next_mark = "\r\n$mark"
+    let at = find_from(body, mark, 0) ?? return .None
+    // Only the start of a line begins a part.
+    if at != 0 && !ends_line(body[0..at]) { return .None }
+    at += mark.len()
+    for _ in 0..MAX_PARTS {
+        if body.len() - at < 2 { return .None }
+        if body[at] == '-' && body[at + 1] == '-' { return .Some(form) }
+        if body[at] != '\r' || body[at + 1] != '\n' { return .None }
+        // The blank line may follow at once, so it includes this line end.
+        let blank = find_from(body, "\r\n\r\n", at) ?? return .None
+        let start = blank + 4
+        // An empty part has its mark right after the blank line.
+        let end = find_from(body, next_mark, start - 2)
+            ?? return .None
+        let size = std.num.max(end, start) - start
+        let head = std.bytes.to_str(body[at..blank]) ?? return .None
+        add_part(mut form, head, body[start..start + size])?
+        at = end + next_mark.len()
+    }
+    .None
+}
+
+/// Returns where a text next occurs in bytes, or `.None`.
+priv fn find_from(bytes: [u8], text: str, from: u64) -> Option<u64> {
+    let at = std.bytes.find(bytes, from, bytes.len(), text)
+    if at == bytes.len() { .None } else { .Some(at) }
+}
+
+/// Returns whether bytes end with a line break.
+priv fn ends_line(bytes: [u8]) -> bool {
+    let size = bytes.len()
+    size >= 2 && bytes[size - 2] == '\r' && bytes[size - 1] == '\n'
+}
+
+/// Adds one part to a form; `.None` when it has no name.
+priv fn add_part(mut form: Form, head: str, data: [u8]) -> Option<()> {
+    let disposition = ""
+    let content_type = "text/plain"
+    for line in head.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        let value = line[colon + 1..].trim().clone()
+        match std.text.lower(line[0..colon].trim()) {
+            "content-disposition" => disposition = value,
+            "content-type" => content_type = value,
+            _ => {}
+        }
+    }
+    let field = parameter(disposition, "name") ?? return .None
+    if parameter(disposition, "filename") is .Some(filename) {
+        let copy: Vec<u8> = Vec.with_capacity(data.len())
+        copy.push_bytes(data)
+        form.files.push(Upload {
+            field,
+            filename,
+            content_type,
+            data: copy,
+        })
+    } else {
+        let text = std.bytes.to_str(data) ?? return .None
+        form.fields.push((field, text))
+    }
+    .Some(())
+}
+
+/// Reads a body made of parts, for the tests.
+priv fn parts(body: str) -> Option<Form> { read_parts(body, "XX") }
+
+test "multipart bodies are split into fields and files" {
+    let text = "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x;\\\"y.txt\"\r\nContent-Type: image/png\r\n\r\nab\r\n--c\r\n--XX\r\ncontent-disposition: form-data; name=e\r\n\r\n\r\n--XX--\r\n"
+    let form = parts(text) ?? Form { fields: [], files: [] }
+    assert form.fields == [("a", "1"), ("e", "")]
+    assert form.files.len() == 1
+    assert form.files[0].filename == "x;\"y.txt"
+    assert form.files[0].content_type == "image/png"
+    assert form.files[0].data == std.bytes.of_str("ab\r\n--c")
+}
+
+test "damaged multipart bodies are refused" {
+    assert parts("") is .None
+    assert parts("--XX") is .None
+    assert parts("--XX\r\n\r\nno name\r\n--XX--") is .None
+    let open = "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1"
+    assert parts(open) is .None
+    assert parts("--XX--") is .Some(_)
+}
+
+test "header parameters are read" {
+    let header = "form-data; name=\"a b\"; filename=c.txt"
+    assert parameter(header, "name") == .Some("a b")
+    assert parameter(header, "filename") == .Some("c.txt")
+    assert parameter(header, "size") is .None
+    assert parameter("form-data; xname=1", "name") is .None
+}

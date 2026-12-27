@@ -1,0 +1,107 @@
+/// Reads and checks the credentials of a request.
+namespace ferro.core
+
+/// A user name and password sent with HTTP Basic.
+pub struct BasicLogin {
+    pub user: str,
+    pub password: str,
+}
+
+/// A 401 that asks for credentials.
+///
+/// Args:
+///     scheme: Scheme for `WWW-Authenticate`, such as `"Bearer"`.
+///     detail: Explanation shown to the client.
+///
+/// Returns:
+///     The error.
+pub fn ApiError.unauthorized(scheme: str, detail: str) -> ApiError {
+    let error = ApiError.new(401, detail)
+    error.challenge = scheme.clone()
+    error
+}
+
+/// A 403 for a client that is known but not allowed.
+pub fn ApiError.forbidden(detail: str) -> ApiError {
+    ApiError.new(403, detail)
+}
+
+/// Returns what follows a scheme in the `Authorization` header.
+priv fn credentials(req: http.Request, scheme: str) -> Option<str> {
+    let header = req.header("Authorization") ?? return .None
+    let size = scheme.len()
+    if header.len() <= size || header.byte(size) != ' ' { return .None }
+    if !header[0..size].eq_ignore_ascii_case(scheme) { return .None }
+    .Some(header[size + 1..].trim().clone())
+}
+
+/// Reads the token of `Authorization: Bearer <token>`.
+///
+/// Args:
+///     req: The request.
+///
+/// Returns:
+///     The token, not checked yet; fails with 401 when there is none.
+pub fn bearer(req: http.Request) -> str fails { ApiError } {
+    let token = credentials(req, "Bearer") ?? ""
+    if token.is_empty() {
+        fail ApiError.unauthorized("Bearer", "A bearer token is required.")
+    }
+    token
+}
+
+/// Reads the login of `Authorization: Basic <credentials>`.
+///
+/// Args:
+///     req: The request.
+///
+/// Returns:
+///     The login, not checked yet; fails with 401 when there is none.
+pub fn basic(req: http.Request) -> BasicLogin fails { ApiError } {
+    let refusal = ApiError.unauthorized("Basic", "A login is required.")
+    let encoded = credentials(req, "Basic") ?? fail refusal
+    let bytes = std.enc.base64_decode_vec(encoded, .Standard) catch {
+        std.Malformed { .. } => fail refusal,
+    }
+    let text = std.bytes.to_str(bytes.view_of()) ?? fail refusal
+    let colon = text.find(":") ?? fail refusal
+    let user = text[0..colon].clone()
+    let password = text[colon + 1..].clone()
+    BasicLogin { user, password }
+}
+
+/// Reads an API key from a header.
+///
+/// Args:
+///     req: The request.
+///     name: Header name, such as `"X-Api-Key"`.
+///
+/// Returns:
+///     The key, not checked yet; fails with 401 when there is none.
+pub fn api_key(req: http.Request, name: str) -> str fails { ApiError } {
+    let key = req.header(name) ?? ""
+    if key.is_empty() {
+        fail ApiError.unauthorized("ApiKey", "The header `$name` is required.")
+    }
+    key
+}
+
+/// Compares secrets in a time that does not depend on where they differ.
+///
+/// Args:
+///     sent: What the client sent.
+///     expected: The secret.
+///
+/// Returns:
+///     Whether they are equal.
+pub fn same_secret(sent: str, expected: str) -> bool {
+    // Equal digests mean equal texts, and hide the length too.
+    let left = std.crypto.sha256(sent)
+    let right = std.crypto.sha256(expected)
+    std.crypto.ct_eq(left, right)
+}
+
+/// Reads a cookie; `.None` when it was not sent.
+pub fn cookie(req: http.Request, name: str) -> Option<str> {
+    http.Cookie.get(req.header("Cookie") ?? "", name)
+}

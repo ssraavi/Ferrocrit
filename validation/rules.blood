@@ -10,6 +10,8 @@ pub const HAS_LT: u64 = 16
 pub const HAS_LE: u64 = 32
 pub const HAS_MULTIPLE_OF: u64 = 64
 pub const IS_EMAIL: u64 = 128
+pub const IS_URL: u64 = 256
+pub const HAS_PATTERN: u64 = 512
 
 /// Static description of one model field: its input key and constraints.
 ///
@@ -19,6 +21,10 @@ pub struct FieldSpec {
     pub key: str,
     /// Extra accepted key, or empty.
     pub alias: str = "",
+    /// Key written to the output, or empty to use `key`.
+    pub output: str = "",
+    /// Regular expression shown in the schema; see [[check_pattern]].
+    pub pattern: str = "",
     /// Whether a missing key is an error.
     pub required: bool = true,
     /// Declared constraints, as a union of the `HAS_` and `IS_` bits.
@@ -50,6 +56,11 @@ pub fn FieldSpec.input_name(spec: FieldSpec) -> str {
     if spec.alias.is_empty() { spec.key.clone() } else { spec.alias.clone() }
 }
 
+/// Returns the name used in the output.
+pub fn FieldSpec.output_name(spec: FieldSpec) -> str {
+    if spec.output.is_empty() { spec.key.clone() } else { spec.output.clone() }
+}
+
 /// Checks every constraint of `spec` against an input value.
 ///
 /// `null` passes, as an optional field without a value. All failures are
@@ -71,6 +82,11 @@ pub fn check_constraints(
     if spec.has(IS_EMAIL) && value.as_str_view() is .Some(text) {
         if !is_email(text) {
             ctx.error("invalid_email", "invalid email address")
+        }
+    }
+    if spec.has(IS_URL) && value.as_str_view() is .Some(text) {
+        if !is_url(text) {
+            ctx.error("url_parsing", "expected an absolute http or https URL")
         }
     }
     let numeric = HAS_GT | HAS_GE | HAS_LT | HAS_LE | HAS_MULTIPLE_OF
@@ -224,4 +240,21 @@ pub fn is_email(text: str) -> bool {
         .Some(index) => index > 0 && dotted,
         .None => false,
     }
+}
+
+/// Returns whether `text` is an absolute `http` or `https` URL with a host.
+pub fn is_url(text: str) -> bool {
+    let url = std.url.parse(text) ?? return false
+    (url.scheme == "http" || url.scheme == "https") && !url.host.is_empty()
+}
+
+/// Compiles the pattern of a field; `derive` calls it at build time.
+///
+/// Args:
+///     text: The regular expression.
+///
+/// Returns:
+///     The matcher, or `.None` when the expression is not valid.
+pub fn compile_pattern(text: str) -> Option<regex.Matcher> {
+    (try regex.Matcher.compile(text, regex.CompileOptions {})).ok()
 }

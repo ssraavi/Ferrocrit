@@ -24,6 +24,23 @@ pub enum Expr {
     In { left: Box<Expr>, values: Vec<Expr> },
     Between { left: Box<Expr>, low: Box<Expr>, high: Box<Expr> },
     Text { left: Box<Expr>, lookup: Lookup, needle: str },
+    /// A column of a certain table; see [[field]].
+    Field { table: str, name: str },
+    /// The name of a selected [[Term]].
+    Alias(str),
+    /// A whole number written into the text, such as an offset.
+    Count(u64),
+    Call { function: Function, args: Vec<Expr>, distinct: bool },
+    Cast { inner: Box<Expr>, kind: ColumnKind },
+    Over { function: Box<Expr>, partition: Vec<Expr>, order: Vec<Order> },
+    /// The single value that a query returns.
+    Query(Box<Plan>),
+    InQuery { left: Box<Expr>, query: Box<Plan> },
+    Exists(Box<Plan>),
+    /// The result for the first key that equals `key`, else `otherwise`.
+    Match { key: Box<Expr>, arms: Vec<(Expr, Expr)>, otherwise: Box<Expr> },
+    /// The value that an upsert tried to insert into a column.
+    Proposed(str),
 }
 
 /// Names a column.
@@ -34,6 +51,17 @@ pub enum Expr {
 /// Returns:
 ///     The column expression.
 pub fn col(name: str) -> Expr from {} { .Column(name.clone()) }
+
+/// Names a column of the table of `M`, for queries on several tables.
+///
+/// Args:
+///     name: Column name.
+///
+/// Returns:
+///     The column expression, qualified with the table.
+pub fn field<M: Model>(name: str) -> Expr from {} {
+    .Field { table: Model.table<M>(), name: name.clone() }
+}
 
 /// Wraps a bound parameter.
 ///

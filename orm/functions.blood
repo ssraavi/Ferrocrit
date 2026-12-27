@@ -1,0 +1,189 @@
+/// SQL functions: aggregates, window functions and a few on single values.
+namespace ferro.orm
+
+/// A SQL function that every supported database has.
+@derive(Copy, Eq, Show)
+pub enum Function {
+    /// `COUNT(*)`
+    CountRows,
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    Lower,
+    Upper,
+    Length,
+    Abs,
+    Round,
+    Coalesce,
+    NullIf,
+    RowNumber,
+    Rank,
+    DenseRank,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+}
+
+/// Returns the SQL name of a function.
+priv fn function_text(function: Function) -> str {
+    match function {
+        .CountRows | .Count => "COUNT",
+        .Sum => "SUM",
+        .Avg => "AVG",
+        .Min => "MIN",
+        .Max => "MAX",
+        .Lower => "LOWER",
+        .Upper => "UPPER",
+        .Length => "LENGTH",
+        .Abs => "ABS",
+        .Round => "ROUND",
+        .Coalesce => "COALESCE",
+        .NullIf => "NULLIF",
+        .RowNumber => "ROW_NUMBER",
+        .Rank => "RANK",
+        .DenseRank => "DENSE_RANK",
+        .Lag => "LAG",
+        .Lead => "LEAD",
+        .FirstValue => "FIRST_VALUE",
+        .LastValue => "LAST_VALUE",
+    }
+}
+
+/// Returns whether a function reduces a group of rows to one value.
+pub fn Function.is_aggregate(function: Function) -> bool {
+    function is .CountRows | .Count | .Sum | .Avg | .Min | .Max
+}
+
+/// Calls a function.
+///
+/// Args:
+///     function: The function.
+///     args: Its arguments.
+///
+/// Returns:
+///     The call expression.
+pub fn call(function: Function, move args: Vec<Expr>) -> Expr {
+    .Call { function, args, distinct: false }
+}
+
+/// Counts rows.
+pub fn count_rows() -> Expr { call(.CountRows, []) }
+
+/// Counts values that are not `NULL`.
+pub fn count(move of: Expr) -> Expr { call(.Count, [move of]) }
+
+/// Counts different values that are not `NULL`.
+pub fn count_distinct(move of: Expr) -> Expr {
+    .Call { function: .Count, args: [move of], distinct: true }
+}
+
+/// Adds values up; `NULL` when there are none.
+///
+/// PostgreSQL and MySQL widen the sum of integers to a decimal. Read it as
+/// `i64` with `sum(..).cast(.Integer)`.
+pub fn sum(move of: Expr) -> Expr { call(.Sum, [move of]) }
+
+/// Averages values as a floating-point number; `NULL` when there are none.
+pub fn avg(move of: Expr) -> Expr { call(.Avg, [move of]).cast(.Real) }
+
+/// Returns the smallest value; `NULL` when there are none.
+pub fn min(move of: Expr) -> Expr { call(.Min, [move of]) }
+
+/// Returns the largest value; `NULL` when there are none.
+pub fn max(move of: Expr) -> Expr { call(.Max, [move of]) }
+
+/// Returns the first argument that is not `NULL`.
+pub fn coalesce(move args: Vec<Expr>) -> Expr { call(.Coalesce, move args) }
+
+/// Lower-cases text.
+pub fn lower(move of: Expr) -> Expr { call(.Lower, [move of]) }
+
+/// Upper-cases text.
+pub fn upper(move of: Expr) -> Expr { call(.Upper, [move of]) }
+
+/// Numbers the rows of a window from 1.
+pub fn row_number() -> Expr { call(.RowNumber, []) }
+
+/// Ranks the rows of a window, with gaps after ties.
+pub fn rank() -> Expr { call(.Rank, []) }
+
+/// Ranks the rows of a window, without gaps.
+pub fn dense_rank() -> Expr { call(.DenseRank, []) }
+
+/// Returns the value `rows` rows earlier in the window.
+pub fn lag(move of: Expr, rows: u32) -> Expr {
+    call(.Lag, [move of, .Count(rows.to_u64())])
+}
+
+/// Returns the value `rows` rows later in the window.
+pub fn lead(move of: Expr, rows: u32) -> Expr {
+    call(.Lead, [move of, .Count(rows.to_u64())])
+}
+
+/// Computes a function over a window instead of a group.
+///
+/// Args:
+///     function: An aggregate or window function call.
+///     partition: Expressions that split the rows; empty for one window.
+///     order: The order within each window.
+///
+/// Returns:
+///     The window expression.
+pub fn Expr.over(
+    move function: Expr,
+    move partition: Vec<Expr>,
+    move order: Vec<Order>,
+) -> Expr {
+    .Over { function: Box.new(move function), partition, order }
+}
+
+/// Converts a value to a column type.
+pub fn Expr.cast(move inner: Expr, kind: ColumnKind) -> Expr {
+    .Cast { inner: Box.new(move inner), kind }
+}
+
+/// Returns whether the expression aggregates the rows of a group.
+///
+/// An aggregate over a window does not, since it keeps every row.
+pub fn Expr.has_aggregate(e: Expr) -> bool {
+    match e {
+        .Call { function, args, .. } => {
+            function.is_aggregate() || any_aggregate(args)
+        }
+        .Cast { inner, .. } | .Not(inner) | .IsNull(inner) => {
+            inner.view().has_aggregate()
+        }
+        .Binary { left, right, .. } => {
+            left.view().has_aggregate() || right.view().has_aggregate()
+        }
+        .All(terms) | .Any(terms) => any_aggregate(terms),
+        _ => false,
+    }
+}
+
+/// Returns whether any expression aggregates.
+priv fn any_aggregate(terms: Vec<Expr>) -> bool {
+    for term in terms { if term.has_aggregate() { return true } }
+    false
+}
+
+/// A selected expression with the name of its column.
+@derive(Eq, Show)
+pub struct Term {
+    pub expr: Expr,
+    /// Column name; empty to let the database choose.
+    pub name: str = "",
+}
+
+/// Names a selected expression.
+///
+/// Order by it with [[alias]].
+pub fn Expr.named(move expr: Expr, name: str) -> Term {
+    Term { expr, name: name.clone() }
+}
+
+/// Refers to a [[Term]] by its name, in an ordering.
+pub fn alias(name: str) -> Expr from {} { .Alias(name.clone()) }

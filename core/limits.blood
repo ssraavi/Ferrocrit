@@ -1,0 +1,94 @@
+/// Limits how often clients may call the API.
+namespace ferro.core
+
+/// Settings of [[RateLimit]].
+pub struct RateLimitOptions {
+    /// Requests allowed per second on average.
+    pub per_second: u64,
+    /// Requests allowed at once after a pause.
+    pub burst: u64,
+    /// Header that identifies a client, such as `"X-Api-Key"`. Requests
+    /// without it share one limit, and so do all when this is empty.
+    ///
+    /// Behind a proxy, name the header in which it puts the client's
+    /// address. A client can set any header that your proxy does not
+    /// overwrite.
+    pub header: str = "",
+    /// Clients remembered at once.
+    pub max_clients: u64 = 100_000,
+}
+
+/// Answers with 429 when a client calls too often.
+///
+/// The limit applies to one process.
+pub layer RateLimit(options: RateLimitOptions): http.App
+    needs { http.App, std.sys.Clock } fails { ratelimit.Error } {
+    let limiter: ratelimit.ShardedKeyedLimiter<str> = new_limiter(options)?
+    defer close_limiter(move limiter)
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let client = client_key(req, options.header)
+        match wait_for(limiter, client, std.sys.Clock.now()) {
+            .Some(wait_ns) => too_many(wait_ns),
+            .None => http.App.handle(mut req),
+        }
+    }
+    ..
+}
+
+/// Creates the table of clients.
+priv fn new_limiter(options: RateLimitOptions)
+    -> ratelimit.ShardedKeyedLimiter<str> fails { ratelimit.Error } {
+    ratelimit.ShardedKeyedLimiter.new<str>(ratelimit.KeyedConfig {
+        rate: ratelimit.Rate.per_second(options.per_second),
+        burst: options.burst,
+        max_keys: options.max_clients,
+    })?
+}
+
+/// Releases the table.
+priv fn close_limiter(move limiter: ratelimit.ShardedKeyedLimiter<str>) {
+    ratelimit.ShardedKeyedLimiter.release(move limiter)
+}
+
+/// Counts a request.
+///
+/// Returns:
+///     How long the client has to wait, in nanoseconds, or `.None` when the
+///     request may pass.
+priv fn wait_for(
+    limiter: ratelimit.ShardedKeyedLimiter<str>,
+    client: str,
+    now: u64,
+) -> Option<u64> {
+    let decision = limiter.check_str(client, now) catch {
+        // The table is full; a new client must not get in for free.
+        ratelimit.Error.KeyLimitReached | ratelimit.Error.InvalidConfig => {
+            return .Some(1_000_000_000)
+        }
+    }
+    match decision {
+        .Allowed => .None,
+        .Denied { retry_after_ns } => .Some(retry_after_ns),
+        .ExceedsBurst => .Some(1_000_000_000),
+    }
+}
+
+/// Returns what a client is counted under.
+///
+/// A digest is as long for a long header as for a short one, and a client
+/// cannot choose digests that slow the table down.
+priv fn client_key(req: http.Request, header: str) -> str {
+    if header.is_empty() { return "" }
+    let value = req.header(header) ?? return ""
+    let digest = std.crypto.sha256(value)
+    std.enc.base64_str(digest[0..16], .UrlNoPad)
+}
+
+/// Builds the 429 with the seconds to wait, rounded up.
+priv fn too_many(wait_ns: u64) -> http.Response {
+    let seconds = std.num.max(wait_ns / 1_000_000_000, 1)
+    ApiError.new(429, "Too many requests; try again later.")
+        .to_response()
+        .with_header("Retry-After", "$seconds")
+}

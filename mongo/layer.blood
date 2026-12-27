@@ -1,0 +1,86 @@
+/// The service that runs commands, and its layer.
+namespace ferro.mongo
+
+/// Runs MongoDB commands on one database.
+pub service Server {
+    /// Runs a command and returns the reply.
+    ///
+    /// The command's name is its first member. Fails when the command, or
+    /// one of its writes, failed.
+    fn command(members: Vec<(str, Bson)>) -> Bson fails { sql.Error }
+}
+
+/// The connections of one server.
+priv struct Store {
+    priv config: Config,
+    priv pool: ferro.wire.Pool<Connection>,
+}
+
+/// A MongoDB server, or the primary of a replica set.
+///
+/// The connection is not encrypted. Use it on a network you trust, such as
+/// one machine or a private one.
+pub layer Open(config: Config): Server
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let store: Store = open_store(config)?
+    defer close_store(move store)
+
+    fn command(members: Vec<(str, Bson)>) -> Bson fails { sql.Error } {
+        run_pooled(store, members)?
+    }
+}
+
+/// Logs in once, so that wrong settings are found at startup.
+priv fn open_store(config: Config) -> Store
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let first = open_connection(config)?
+    let pool = ferro.wire.Pool.new<Connection>(
+        config.max_connections,
+        config.timeout_ms,
+    )
+    pool.keep(move first)
+    Store { config: config.clone(), pool }
+}
+
+/// Closes every connection.
+priv fn close_store(move store: Store)
+    needs { std.sys.Net, std.sys.Poll } {
+    let Store { pool, .. } = move store
+    for idle in move pool.into_idle() { close_connection(move idle) }
+}
+
+/// Runs a command on an idle connection, or on a new one.
+priv fn run_pooled(store: Store, members: Vec<(str, Bson)>) -> Bson
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let idle = store.pool.enter() catch { _ => fail sql.Error.Timeout }
+    defer store.pool.leave()
+    let usable = match move idle {
+        .Some(connection) => {
+            if connection.stream.is_idle() {
+                Option<Connection>.Some(move connection)
+            } else {
+                close_connection(move connection)
+                Option<Connection>.None
+            }
+        }
+        .None => Option<Connection>.None,
+    }
+    let connection = match move usable {
+        .Some(connection) => connection,
+        .None => open_connection(store.config)?,
+    }
+    let result = try run(
+        mut connection,
+        store.config.database,
+        members,
+    )
+    if connection.broken {
+        close_connection(move connection)
+    } else {
+        store.pool.keep(move connection)
+    }
+    result?
+}

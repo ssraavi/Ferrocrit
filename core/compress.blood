@@ -1,0 +1,102 @@
+/// Compresses responses for clients that accept it.
+namespace ferro.core
+
+/// Settings of [[Compress]].
+@derive(Copy)
+pub struct CompressOptions {
+    /// Smaller bodies are sent as they are.
+    pub min_size: u64 = 1024,
+    /// Effort of gzip, 1 to 9.
+    pub level: u8 = 6,
+}
+
+/// Compresses text responses with zstd or gzip.
+///
+/// Do not use it for pages that hold both a secret and text chosen by the
+/// client: the size of the response would reveal the secret bit by bit.
+pub layer Compress(options: CompressOptions): http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let accepted = req.header("Accept-Encoding") ?? ""
+        let response = http.App.handle(mut req)
+        if !can_shrink(response, options) { return response }
+        response = response.with_added_header("Vary", "Accept-Encoding")
+        let encoding = choose_encoding(accepted)
+        if encoding.is_empty() { return response }
+        let body = response.body.as_bytes()
+        let small = if encoding == "zstd" {
+            std.compress.zstd.compress(body)
+        } else {
+            let level = std.num.clamp(options.level, 1, 9)
+            std.compress.gzip.compress_level(body, level)
+        }
+        if small.len() >= body.len() { return response }
+        response.body = .Bytes(small)
+        response.with_header("Content-Encoding", encoding)
+    }
+    ..
+}
+
+/// Returns whether compressing a response is allowed and worth it.
+priv fn can_shrink(response: http.Response, options: CompressOptions)
+    -> bool {
+    let has_body = response.body is .Text(_) | .Bytes(_)
+    has_body
+        && response.status == 200
+        && response.body.len() >= options.min_size
+        && response.header("Content-Encoding") is .None
+        && response.content_type != EVENT_STREAM
+        && is_text_type(response.content_type)
+}
+
+/// Returns whether a media type is text, which compresses well.
+priv fn is_text_type(content_type: str) -> bool {
+    let end = content_type.find(";") ?? content_type.len()
+    let media = std.text.lower(content_type[0..end].trim())
+    media.starts_with("text/")
+        || media.ends_with("json")
+        || media.ends_with("xml")
+        || media.ends_with("javascript")
+        || media == "application/wasm"
+}
+
+/// Returns the best encoding a client accepts, or nothing.
+///
+/// Args:
+///     header: The value of `Accept-Encoding`.
+///
+/// Returns:
+///     `"zstd"`, `"gzip"` or an empty text.
+priv fn choose_encoding(header: str) -> str {
+    let zstd = quality_of(header, "zstd")
+    let gzip = quality_of(header, "gzip")
+    if zstd > 0.0 && zstd >= gzip { return "zstd" }
+    if gzip > 0.0 { "gzip" } else { "" }
+}
+
+/// Returns the preference for an encoding, 0 when it is not accepted.
+priv fn quality_of(header: str, name: str) -> f64 {
+    let wildcard = 0.0
+    for part in header.split(",") {
+        let pieces = part.split(";")
+        let quality = 1.0
+        for i in 1..pieces.len() {
+            let piece = std.text.lower(pieces[i].trim())
+            if piece.starts_with("q=") {
+                quality = std.num.parse_f64(piece[2..].trim()) ?? 0.0
+            }
+        }
+        let coding = std.text.lower(pieces[0].trim())
+        if coding == name { return quality }
+        if coding == "*" { wildcard = quality }
+    }
+    wildcard
+}
+
+test "the best accepted encoding is chosen" {
+    assert choose_encoding("gzip, zstd") == "zstd"
+    assert choose_encoding("gzip;q=1.0, zstd;q=0.5") == "gzip"
+    assert choose_encoding("gzip;q=0") == ""
+    assert choose_encoding("*") == "zstd"
+    assert choose_encoding("br") == ""
+    assert choose_encoding("") == ""
+}

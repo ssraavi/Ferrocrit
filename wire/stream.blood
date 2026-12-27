@@ -1,0 +1,175 @@
+/// A blocking TCP connection with timeouts.
+namespace ferro.wire
+
+/// Why an exchange with a server ended.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The connection could not be opened, or it broke.
+    Closed,
+    /// The server did not answer in time.
+    Timeout,
+    /// The server sent something that the protocol does not allow.
+    Malformed,
+}
+
+/// Token of the only descriptor in a poller.
+priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Bytes requested from the socket at once.
+priv const CHUNK: u64 = 65_536
+
+/// An open connection.
+pub linear struct Stream {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    /// Received bytes; the ones before `at` are used up.
+    priv inbox: std.bytes.Bytes,
+    priv at: u64,
+    /// Longest wait for more bytes, in nanoseconds.
+    priv patience: u64,
+}
+
+/// Connects to the first address of `host` that answers.
+///
+/// Args:
+///     host: Name or IP address.
+///     port: TCP port.
+///     timeout_ms: Longest wait for the connection, and for each answer.
+///
+/// Returns:
+///     The connection; fails with `Closed` when no address answers.
+pub fn connect(host: str, port: u16, timeout_ms: u64) -> Stream
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { Error } {
+    let addresses: Vec<str> = match (try std.sys.IpAddr.parse(host)) {
+        .Ok(_) => [host.clone()],
+        .Err(_) => std.sys.Dns.resolve(host) catch {
+            _ => fail Error.Closed,
+        },
+    }
+    let seconds = (timeout_ms / 1000).to_i64()
+    let rest = (timeout_ms % 1000 * 1_000_000).to_i64()
+    let limit = std.os.Timespec { sec: seconds, nsec: rest }
+    for address in addresses {
+        let ip = std.sys.IpAddr.parse(address) ?? continue
+        let target = match ip {
+            .V4(ip) => std.sys.SocketAddr.V4 { ip, port },
+            .V6(ip) => std.sys.SocketAddr.V6 { ip, port },
+        }
+        match move (try std.sys.Net.connect(target, .Some(limit))) {
+            .Ok(fd) => return watch(move fd, timeout_ms * 1_000_000)?,
+            .Err(_) => {}
+        }
+    }
+    fail Error.Closed
+}
+
+/// Registers a connected socket for reading.
+priv fn watch(move fd: std.os.Fd, patience: u64) -> Stream
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let ready = try open_poller(fd)
+    match ready {
+        .Ok(poller) => Stream {
+            fd: move fd,
+            poller,
+            inbox: std.bytes.Bytes.new(),
+            at: 0,
+            patience,
+        },
+        .Err(problem) => {
+            std.sys.Net.close_quiet(move fd)
+            fail problem
+        }
+    }
+}
+
+/// Opens a poller that watches one socket for input.
+priv fn open_poller(fd: std.os.Fd) -> std.sys.Poller
+    needs { std.sys.Poll } fails { Error } {
+    let poller = std.sys.Poll.open() catch { _ => fail Error.Closed }
+    let readable = std.sys.Interest.of(.Readable)
+    let watched = try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        TOKEN,
+        readable,
+    )
+    if watched is .Err(_) {
+        std.sys.Poll.close(mut poller) ?? ()
+        fail Error.Closed
+    }
+    poller
+}
+
+/// Closes a connection.
+pub fn Stream.close(move stream: Stream)
+    needs { std.sys.Net, std.sys.Poll } {
+    let Stream { fd, poller, .. } = move stream
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends every byte of `data`.
+pub fn Stream.write(stream: Stream, data: [u8]) needs { std.sys.Net }
+    fails { Error } {
+    std.sys.Net.send(stream.fd, data) catch { _ => fail Error.Closed }
+}
+
+/// Receives exactly `count` bytes.
+///
+/// Args:
+///     stream: The connection.
+///     count: How many bytes to wait for.
+///
+/// Returns:
+///     The bytes; fails when the connection ends or stays silent before.
+pub fn Stream.read(mut stream: Stream, count: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    while stream.inbox.len() - stream.at < count { stream.receive()? }
+    let end = stream.at + count
+    let out: Vec<u8> = Vec.with_capacity(count)
+    out.push_bytes(stream.inbox.view_range(stream.at, end))
+    stream.at = end
+    if end == stream.inbox.len() {
+        stream.inbox.clear()
+        stream.at = 0
+    }
+    out
+}
+
+/// Waits for input and appends it to the inbox.
+priv fn Stream.receive(mut stream: Stream)
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = std.sys.Poll.wait(
+        mut stream.poller,
+        mut events,
+        .Some(stream.patience),
+    ) catch {
+        problem => if problem.is_interrupted() { 1 } else {
+            fail Error.Closed
+        },
+    }
+    if ready == 0 { fail Error.Timeout }
+    let received = try std.sys.Net.recv_upto(
+        stream.fd,
+        mut stream.inbox,
+        CHUNK,
+    )
+    let got = (move received).ok() ?? fail Error.Closed
+    if got == 0 { fail Error.Closed }
+}
+
+/// Returns whether an idle connection still works.
+///
+/// A server sends nothing on its own, so any input means that it closed the
+/// connection.
+pub fn Stream.is_idle(mut stream: Stream) -> bool needs { std.sys.Poll } {
+    if stream.inbox.len() > stream.at { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = try std.sys.Poll.wait(
+        mut stream.poller,
+        mut events,
+        .Some(0),
+    )
+    ready is .Ok(0)
+}

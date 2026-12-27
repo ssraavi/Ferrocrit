@@ -1,9 +1,10 @@
 # Ferrocrit
 
 A web framework for [Blood](https://github.com/anomalyco/blood) with typed
-routes, Pydantic-style validation, OpenAPI 3.1 and a Django-style ORM.
+routes, Pydantic-style validation, OpenAPI 3.1, WebSockets, HTTP/2 and a
+Django-style ORM.
 
-> **Experimental.** Many features are missing, and Blood itself is pre-alpha.
+> **Experimental.** Most of it is new, and Blood itself is pre-alpha.
 > Do not use it in production. [What works and what doesn't](docs/STATUS.md)
 
 ```blood
@@ -38,7 +39,7 @@ error. The API is described at `/openapi.json`, `/docs` and `/redoc`.
 
 ## Try it
 
-You need Blood 0.0.23 and Clang 16 or newer.
+You need Blood 0.0.24 and Clang 16 or newer.
 [Install Blood](https://github.com/anomalyco/blood#get-started), then:
 
 ```sh
@@ -50,14 +51,24 @@ curl 'http://127.0.0.1:8000/hello/world?shout=yes'
 
 | Package | Contents |
 |---|---|
-| [`ferro.core`](core/README.md) | Routes, extractors, errors, server |
+| [`ferro.core`](core/README.md) | Routes, extractors, middleware, live connections, server |
 | [`ferro.validation`](validation/README.md) | Decoding, rules, JSON Schema |
 | [`ferro.openapi`](openapi/README.md) | OpenAPI document and pages |
-| [`ferro.orm`](orm/README.md) | Models, querysets, SQL compiler |
+| [`ferro.orm`](orm/README.md) | Models, querysets, relations, reports, migrations |
 | [`ferro.sqlite`](sqlite/README.md) | SQLite backend on Blood's `bsqlite` |
+| [`ferro.mysql`](mysql/README.md) | MySQL 8 backend |
+| [`ferro.mongo`](mongo/README.md) | Querysets on MongoDB |
+| [`ferro.wire`](wire/README.md) | Connections and pools for both drivers |
+| [`ferro.cache`](cache/README.md) | Cache for text and models |
+| [`ferro.config`](config/README.md) | Settings from files and the environment |
+| [`ferro.cli`](cli/README.md) | Command line: serve, migrate, inspect |
 
-`examples/hello_world` is the smallest application, and `bench/todo` is a CRUD
-API on SQLite.
+| Example | Shows |
+|---|---|
+| `examples/hello_world` | The smallest application |
+| `examples/chat` | WebSockets, event streams, sessions, uploads, middleware, TLS and HTTP/2 |
+| `examples/shop` | Migrations, joins, settings, a cache and the command line |
+| `bench/todo` | A CRUD API on SQLite |
 
 ## Performance
 
@@ -70,7 +81,8 @@ API on SQLite.
 | `POST /todos` (SQLite) | 36,343 req/s |
 | `POST /todos` (SQLite, every commit flushed) | 33,624 req/s |
 
-One server core and 32 connections.
+One server core and 32 connections, measured with an earlier version on
+Blood 0.0.23.
 [Method, caveats and a comparison with a Rust framework](docs/BENCHMARKS.md)
 
 ## Development
@@ -79,7 +91,21 @@ One server core and 32 connections.
 blood check
 blood test
 blood lint
+blood build examples.chat.main -o build/chat
+python3 tools/live.py build/chat
 ```
+
+`tools/live.py` checks the server over real sockets. `tests/databases` checks
+the ORM against a running database:
+
+```sh
+blood build tests.databases.main -o build/databases
+build/databases 'postgres://user:password@localhost/scratch'
+build/databases 'mysql://user:password@localhost/scratch'
+build/databases 'mongodb://localhost/scratch'
+```
+
+It creates and drops tables, so give it a database of its own.
 
 [Tear models](tests/models/README.md) test a running server with generated
 requests.

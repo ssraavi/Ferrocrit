@@ -1,0 +1,199 @@
+/// The `ferro.orm.Backend` layer of this package.
+namespace ferro.mysql
+
+/// The connections of one server.
+priv struct Store {
+    priv config: Config,
+    priv pool: ferro.wire.Pool<Connection>,
+    /// Connections in a transaction, with its number.
+    priv held: std.sync.Mutex<Vec<Held>>,
+    priv last_tx: std.sync.Atomic<u64>,
+}
+
+/// A connection that a transaction uses.
+priv linear struct Held {
+    priv tx: u64,
+    priv connection: Connection,
+}
+
+/// A MySQL 8 server.
+///
+/// The connection is not encrypted. Use it on a network you trust, such as
+/// one machine or a private one.
+pub layer Open(config: Config): ferro.orm.Backend
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let store: Store = open_store(config)?
+    defer close_store(move store)
+
+    fn dialect() -> sql.Dialect { .Mysql }
+
+    fn fetch(_access: ferro.orm.Access, text: str, params: [sql.Val])
+        -> ferro.orm.Cells fails { sql.Error } {
+        run_pooled(store, text, params)?.cells
+    }
+
+    fn execute(text: str, params: [sql.Val]) -> i64 fails { sql.Error } {
+        run_pooled(store, text, params)?.changes
+    }
+
+    fn insert(text: str, params: [sql.Val]) -> i64 fails { sql.Error } {
+        run_pooled(store, text, params)?.generated
+    }
+
+    /// Runs one statement; the server refuses several at once.
+    fn script(text: str) fails { sql.Error } {
+        let _ = run_pooled(store, text, [])?
+    }
+
+    fn begin() -> u64 fails { sql.Error } { begin_tx(store)? }
+
+    fn commit(tx: u64) fails { sql.Error } { end_tx(store, tx, "COMMIT")? }
+
+    fn rollback(tx: u64) fails { sql.Error } {
+        end_tx(store, tx, "ROLLBACK")?
+    }
+
+    fn fetch_in(tx: u64, text: str, params: [sql.Val]) -> ferro.orm.Cells
+        fails { sql.Error } {
+        run_held(store, tx, text, params)?.cells
+    }
+
+    fn execute_in(tx: u64, text: str, params: [sql.Val]) -> i64
+        fails { sql.Error } {
+        run_held(store, tx, text, params)?.changes
+    }
+
+    fn insert_in(tx: u64, text: str, params: [sql.Val]) -> i64
+        fails { sql.Error } {
+        run_held(store, tx, text, params)?.generated
+    }
+}
+
+/// Logs in once, so that wrong settings are found at startup.
+priv fn open_store(config: Config) -> Store
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let first = open_connection(config)?
+    let pool = ferro.wire.Pool.new<Connection>(
+        config.max_connections,
+        config.timeout_ms,
+    )
+    pool.keep(move first)
+    Store {
+        config: config.clone(),
+        pool,
+        held: std.sync.Mutex.new(Vec.new_linear<Held>()),
+        last_tx: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// Closes every connection; the server undoes open transactions.
+priv fn close_store(move store: Store)
+    needs { std.sys.Net, std.sys.Poll } {
+    let Store { pool, held, .. } = move store
+    for lease in move std.sync.Mutex.into_inner(move held) {
+        let Held { connection, .. } = move lease
+        close_connection(move connection)
+    }
+    for idle in move pool.into_idle() { close_connection(move idle) }
+}
+
+/// Takes a connection that works out of the pool, or opens one.
+priv fn borrow_connection(store: Store) -> Connection
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let idle = store.pool.enter() catch { _ => fail sql.Error.Timeout }
+    match move idle {
+        .Some(connection) => {
+            if connection.stream.is_idle() { return connection }
+            connection.broken = true
+            close_connection(move connection)
+        }
+        .None => {}
+    }
+    let opened = try open_connection(store.config)
+    if opened is .Err(_) { store.pool.leave() }
+    opened?
+}
+
+/// Returns a connection to the pool, or closes a broken one.
+priv fn give_back(store: Store, move connection: Connection)
+    needs { std.sys.Net, std.sys.Poll } {
+    if connection.broken {
+        close_connection(move connection)
+    } else {
+        store.pool.keep(move connection)
+    }
+    store.pool.leave()
+}
+
+/// Runs a statement on its own.
+priv fn run_pooled(store: Store, text: str, params: [sql.Val]) -> Outcome
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let connection = borrow_connection(store)?
+    let result = try run(mut connection, text, params)
+    give_back(store, move connection)
+    result?
+}
+
+/// Starts a transaction on a connection of its own.
+priv fn begin_tx(store: Store) -> u64
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let connection = borrow_connection(store)?
+    let started = try run(mut connection, "START TRANSACTION", [])
+    if started is .Err(problem) {
+        give_back(store, move connection)
+        fail problem
+    }
+    let tx = store.last_tx.fetch_add(1, .Relaxed) + 1
+    store.held.with { mut held =>
+        held.push_linear(Held { tx, connection: move connection })
+    }
+    tx
+}
+
+/// Takes the connection of a transaction.
+priv fn take_held(store: Store, tx: u64) -> Held fails { sql.Error } {
+    let found = store.held.with { mut held =>
+        let place: Option<u64> = .None
+        for i in 0..held.len_linear() {
+            if held[i].tx == tx { place = .Some(i) }
+        }
+        match place {
+            .Some(i) => (try held.remove(i)).ok(),
+            .None => Option<Held>.None,
+        }
+    }
+    match move found {
+        .Some(lease) => lease,
+        .None => fail sql.Error.Transaction,
+    }
+}
+
+/// Runs a statement in a transaction.
+priv fn run_held(store: Store, tx: u64, text: str, params: [sql.Val])
+    -> Outcome needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let lease = take_held(store, tx)?
+    let result = try run(mut lease.connection, text, params)
+    store.held.with { mut held => held.push_linear(move lease) }
+    result?
+}
+
+/// Ends a transaction. A failed commit leaves it open, to be rolled back.
+priv fn end_tx(store: Store, tx: u64, verb: str)
+    needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let lease = take_held(store, tx)?
+    let result = try run(mut lease.connection, verb, [])
+    if result is .Err(problem) && verb == "COMMIT" {
+        store.held.with { mut held => held.push_linear(move lease) }
+        fail problem
+    }
+    let Held { connection, .. } = move lease
+    // The server undoes the transaction of a connection that closes.
+    if result is .Err(_) { connection.broken = true }
+    give_back(store, move connection)
+    let _ = result?
+}

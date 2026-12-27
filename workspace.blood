@@ -1,9 +1,25 @@
 /// Ferrocrit workspace: packages, examples, benchmarks and tests.
 Workspace {
-    members: ["validation", "openapi", "orm", "sqlite", "core", "examples/*", "bench/*", "tests/notes"]
+    toolchain: "0.0.24"
+    members: [
+        "validation",
+        "openapi",
+        "orm",
+        "sqlite",
+        "wire",
+        "mysql",
+        "mongo",
+        "core",
+        "cache",
+        "config",
+        "cli",
+        "examples/*",
+        "bench/*",
+        "tests/databases",
+        "tests/notes",
+    ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

@@ -1,0 +1,187 @@
+/// [[Validate]] for maps and tuples.
+namespace ferro.validation
+
+/// Returns the schema of an object whose members all look like `item`.
+priv fn map_schema(item: str) -> str {
+    "{\"type\":\"object\",\"additionalProperties\":$item}"
+}
+
+/// Reads every member of an object, in the order they were sent.
+priv fn read_members<T: Validate>(
+    input: std.json.Value,
+    mut ctx: Context,
+) -> Vec<(str, T)> from {} fails { Invalid } {
+    let .Object { keys, values } = input else {
+        wrong_type(mut ctx, "dict_type", "an object", input)?
+        fail Invalid {}
+    }
+    let members: Vec<(str, T)> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        ctx.enter(.Key(keys.get(i).clone()))
+        match move (try Validate.read<T>(values.get(i), mut ctx)) {
+            .Ok(item) => members.push((keys.get(i).clone(), move item)),
+            .Err(_) => {}
+        }
+        ctx.leave()
+    }
+    if members.len() < keys.len() { fail Invalid {} }
+    members
+}
+
+/// Appends one member of an object.
+priv fn write_entry<T: Validate>(
+    mut out: str,
+    index: u64,
+    key: str,
+    value: T,
+) {
+    if index > 0 { out.push(",") }
+    out.push(std.json.encode(key))
+    out.push(":")
+    Validate.write<T>(value, mut out)
+}
+
+/// An object with any keys, in the order they were sent.
+///
+/// `Map` hashes without a secret, so a client can choose keys that collide.
+/// Read untrusted objects of unlimited size into a `std.BTreeMap`.
+impl<T: Validate> Validate for Map<str, T> {
+    fn read(input: std.json.Value, mut ctx: Context) -> Map<str, T>
+        fails { Invalid } {
+        let out: Map<str, T> = Map.new()
+        for (key, item) in move read_members<T>(input, mut ctx)? {
+            out.insert(move key, move item)
+        }
+        out
+    }
+    fn write(value: Map<str, T>, mut out: str) {
+        out.push("{")
+        let keys = value.keys_view()
+        let values = value.values_view()
+        for i in 0..keys.len() {
+            write_entry<T>(mut out, i, keys[i], values[i])
+        }
+        out.push("}")
+    }
+    fn check(value: Map<str, T>, mut ctx: Context) {}
+    fn schema(mut registry: SchemaRegistry) -> str {
+        map_schema(Validate.schema<T>(mut registry))
+    }
+    fn describe(mut shape: ObjectShape, mut registry: SchemaRegistry) {}
+}
+
+/// An object with any keys, sorted by key.
+impl<T: Validate> Validate for std.BTreeMap<str, T> {
+    fn read(input: std.json.Value, mut ctx: Context) -> std.BTreeMap<str, T>
+        fails { Invalid } {
+        let out: std.BTreeMap<str, T> = std.BTreeMap.new()
+        for (key, item) in move read_members<T>(input, mut ctx)? {
+            out.insert(move key, move item)
+        }
+        out
+    }
+    fn write(value: std.BTreeMap<str, T>, mut out: str) {
+        out.push("{")
+        let index: u64 = 0
+        value.for_each { key, item =>
+            write_entry<T>(mut out, index, key, item)
+            index += 1
+        }
+        out.push("}")
+    }
+    fn check(value: std.BTreeMap<str, T>, mut ctx: Context) {}
+    fn schema(mut registry: SchemaRegistry) -> str {
+        map_schema(Validate.schema<T>(mut registry))
+    }
+    fn describe(mut shape: ObjectShape, mut registry: SchemaRegistry) {}
+}
+
+/// Fails unless `input` is an array of exactly `size` items.
+priv fn check_tuple(input: std.json.Value, mut ctx: Context, size: u64)
+    fails { Invalid } {
+    let .List { items } = input else {
+        wrong_type(mut ctx, "tuple_type", "an array", input)?
+        fail Invalid {}
+    }
+    if items.len() != size {
+        reject(
+            mut ctx,
+            "tuple_length",
+            "expected exactly $size items, got ${items.len()}",
+        )?
+    }
+}
+
+/// Reads item `index` of an array checked with [[check_tuple]].
+priv fn tuple_item<T: Validate>(
+    input: std.json.Value,
+    mut ctx: Context,
+    index: u64,
+) -> Option<T> {
+    match input.at_view(index) {
+        .Some(item) => (try read_item<T>(item, mut ctx, index)).ok(),
+        .None => .None,
+    }
+}
+
+/// Returns the schema of a tuple with these item schemas.
+priv fn tuple_schema(items: Vec<str>) -> str {
+    let size = items.len()
+    let list = std.text.join(items, ",")
+    let head = "{\"type\":\"array\",\"prefixItems\":[$list]"
+    "$head,\"items\":false,\"minItems\":$size,\"maxItems\":$size}"
+}
+
+impl<A: Validate, B: Validate> Validate for (A, B) {
+    fn read(input: std.json.Value, mut ctx: Context) -> (A, B)
+        fails { Invalid } {
+        check_tuple(input, mut ctx, 2)?
+        let first = tuple_item<A>(input, mut ctx, 0)
+        let second = tuple_item<B>(input, mut ctx, 1)
+        (take(move first)?, take(move second)?)
+    }
+    fn write(value: (A, B), mut out: str) {
+        out.push("[")
+        Validate.write<A>(value.0, mut out)
+        out.push(",")
+        Validate.write<B>(value.1, mut out)
+        out.push("]")
+    }
+    fn check(value: (A, B), mut ctx: Context) {}
+    fn schema(mut registry: SchemaRegistry) -> str {
+        tuple_schema([
+            Validate.schema<A>(mut registry),
+            Validate.schema<B>(mut registry),
+        ])
+    }
+    fn describe(mut shape: ObjectShape, mut registry: SchemaRegistry) {}
+}
+
+impl<A: Validate, B: Validate, C: Validate> Validate for (A, B, C) {
+    fn read(input: std.json.Value, mut ctx: Context) -> (A, B, C)
+        fails { Invalid } {
+        check_tuple(input, mut ctx, 3)?
+        let first = tuple_item<A>(input, mut ctx, 0)
+        let second = tuple_item<B>(input, mut ctx, 1)
+        let third = tuple_item<C>(input, mut ctx, 2)
+        (take(move first)?, take(move second)?, take(move third)?)
+    }
+    fn write(value: (A, B, C), mut out: str) {
+        out.push("[")
+        Validate.write<A>(value.0, mut out)
+        out.push(",")
+        Validate.write<B>(value.1, mut out)
+        out.push(",")
+        Validate.write<C>(value.2, mut out)
+        out.push("]")
+    }
+    fn check(value: (A, B, C), mut ctx: Context) {}
+    fn schema(mut registry: SchemaRegistry) -> str {
+        tuple_schema([
+            Validate.schema<A>(mut registry),
+            Validate.schema<B>(mut registry),
+            Validate.schema<C>(mut registry),
+        ])
+    }
+    fn describe(mut shape: ObjectShape, mut registry: SchemaRegistry) {}
+}

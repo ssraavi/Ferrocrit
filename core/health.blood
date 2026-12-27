@@ -1,0 +1,52 @@
+/// Health checks for load balancers and orchestrators.
+namespace ferro.core
+
+/// Path that answers while the process runs.
+pub const LIVE_PATH: str = "/health/live"
+/// Path that answers while the application can do its work.
+pub const READY_PATH: str = "/health/ready"
+
+/// Something the application depends on.
+pub service Readiness {
+    /// Returns the name of every dependency and whether it works.
+    fn checks() -> Vec<(str, bool)>
+}
+
+/// Checks that the database answers.
+pub layer Readiness.Database: Readiness needs { ferro.orm.Backend } {
+    fn checks() -> Vec<(str, bool)> {
+        let answer = try ferro.orm.Backend.fetch(.Read, "SELECT 1", [])
+        [("database", answer is .Ok(_))]
+    }
+}
+
+/// Checks nothing, for applications without dependencies.
+pub layer Readiness.None: Readiness {
+    fn checks() -> Vec<(str, bool)> { [] }
+}
+
+/// Answers [[LIVE_PATH]] with 200, and [[READY_PATH]] with 200 or 503.
+///
+/// The checks run on the event loop, so they should be quick.
+pub layer HealthChecks: http.App needs { http.App, Readiness } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if !(req.method() is .Get | .Head) { return http.App.handle(mut req) }
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if path == LIVE_PATH { return json_text(200, "{\"status\":\"ok\"}") }
+        if path != READY_PATH { return http.App.handle(mut req) }
+        let healthy = true
+        let list = ""
+        for (name, works) in Readiness.checks() {
+            if !works { healthy = false }
+            if !list.is_empty() { list.push(",") }
+            list.push(std.json.encode(name))
+            list.push(if works { ":\"ok\"" } else { ":\"failed\"" })
+        }
+        let status = if healthy { "ok" } else { "failed" }
+        json_text(
+            if healthy { 200 } else { 503 },
+            "{\"status\":\"$status\",\"checks\":{$list}}",
+        )
+    }
+    ..
+}

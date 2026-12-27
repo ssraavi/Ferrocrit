@@ -1,0 +1,61 @@
+/// Serves files from a folder.
+namespace ferro.core
+
+/// Settings of [[StaticFiles]].
+pub struct StaticOptions {
+    /// Path under which the files appear, such as `"/static"`.
+    pub prefix: str,
+    /// The folder. Only trusted programs may change it.
+    pub folder: str,
+    /// `Cache-Control` of every file; empty to leave it out.
+    pub cache: str = "public, max-age=3600",
+    /// Largest file that is served; it is read into memory.
+    pub max_bytes: u64 = 16_777_216,
+}
+
+/// Answers `GET` and `HEAD` below a prefix with files.
+///
+/// It answers conditional requests and single byte ranges, and never leaves
+/// the folder or follows a symbolic link. Files are read on the event loop,
+/// so put a CDN or proxy in front of large or busy sites.
+pub layer StaticFiles(options: StaticOptions): http.App
+    needs { http.App, std.sys.Fs } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let reads = req.method() is .Get | .Head
+        if !reads { return http.App.handle(mut req) }
+        let .Some(path) = name_below(req, options.prefix) else {
+            return http.App.handle(mut req)
+        }
+        let cache: Option<str> = if options.cache.is_empty() {
+            .None
+        } else {
+            .Some(options.cache.clone())
+        }
+        let response = http.serve_file(
+            std.path.OsPath.from_str(options.folder),
+            path,
+            req,
+            http.FileOptions {
+                cache_control: cache,
+                max_buffered_bytes: options.max_bytes,
+            },
+        )
+        if response.status == 404 {
+            return ApiError.not_found("No such file.").to_response()
+        }
+        response
+    }
+    ..
+}
+
+/// Returns the rest of a request's path when it lies below `prefix`.
+priv fn name_below(req: http.Request, prefix: str) -> Option<str> {
+    let path = std.bytes.to_str(req.path()) ?? return .None
+    if !path.starts_with(prefix) { return .None }
+    let rest = path[prefix.len()..].clone()
+    if rest.is_empty() || rest.starts_with("/") {
+        .Some(rest)
+    } else {
+        .None
+    }
+}

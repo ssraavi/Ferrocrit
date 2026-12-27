@@ -15,12 +15,23 @@ pub struct ModelAttrs {
     pub auto: bool = false,
     /// Adds a `UNIQUE` constraint.
     pub unique: bool = false,
+    /// Adds an index.
+    pub index: bool = false,
+    /// Makes a foreign key of the column: `"table.column"`.
+    pub references: str = "",
+    /// What deleting the other row does: `"restrict"`, `"cascade"` or
+    /// `"set_null"`.
+    pub on_delete: str = "restrict",
+    /// Most characters of a text column on MySQL. Other databases do not
+    /// limit it; validate the input instead.
+    pub max_length: i64 = 0,
 }
 
 /// Bits of [[ColumnDef]]`.flags`.
 pub const IS_PRIMARY_KEY: u64 = 1
 pub const IS_AUTO: u64 = 2
 pub const IS_UNIQUE: u64 = 4
+pub const IS_INDEXED: u64 = 8
 
 /// The storage class of a column.
 @derive(Copy, Eq, Show)
@@ -34,6 +45,40 @@ pub struct ColumnDef {
     pub nullable: bool,
     /// Union of the `IS_` bits.
     pub flags: u64,
+    /// Most characters on MySQL; 0 for no limit.
+    pub max_length: u64 = 0,
+    /// The foreign key, if the column is one.
+    pub reference: Option<Reference> = .None,
+}
+
+/// Adds a foreign key to a column.
+///
+/// Args:
+///     column: The column.
+///     target: `"table.column"`.
+///     on_delete: `"restrict"`, `"cascade"` or `"set_null"`.
+///
+/// Returns:
+///     The column with its reference.
+pub fn refer(move column: ColumnDef, target: str, on_delete: str)
+    -> ColumnDef {
+    let dot = target.find(".") ?? return column
+    column.reference = .Some(Reference {
+        table: target[0..dot].clone(),
+        column: target[dot + 1..].clone(),
+        on_delete: match on_delete {
+            "cascade" => .Cascade,
+            "set_null" => .SetNull,
+            _ => .Restrict,
+        },
+    })
+    column
+}
+
+/// Limits the length of a text column.
+pub fn limit_length(move column: ColumnDef, length: u64) -> ColumnDef {
+    column.max_length = length
+    column
 }
 
 /// A scalar that a column can store.
@@ -119,6 +164,9 @@ impl<T: ColumnType> ColumnType for Option<T> {
         ferro.orm.assign,
         ferro.orm.Cells.next,
         ferro.orm.column_def,
+        ferro.orm.limit_length,
+        ferro.orm.refer,
+        ferro.orm.val,
         ferro.orm.parse_ordering,
     ],
 )
@@ -133,6 +181,8 @@ pub trait Model {
     fn ordering() -> Vec<Order>
     /// Values to insert: every column that the database does not generate.
     fn values(row: Self) -> Vec<Assignment>
+    /// Returns the primary key of a row.
+    fn key_of(row: Self) -> Expr
     /// Decodes the next row; its cells are in field order.
     fn decode(mut cells: Cells) -> Self from {} fails { sql.Error }
 }

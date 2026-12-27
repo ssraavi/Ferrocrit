@@ -83,17 +83,36 @@ priv fn respond(mut req: http.Request) -> http.Response needs { http.App } {
 }
 
 /// The application, as the event loop calls it.
-priv layer Site: http.Exchange needs { http.App } {
+///
+/// `desk` takes the sockets; without one, live routes answer with 503.
+priv layer Site(desk: Option<view Desk>): http.Exchange
+    needs { http.App, http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
     }
 
     fn handle(
-        _meta: http.RequestMeta,
+        meta: http.RequestMeta,
         mut req: http.Request,
         _body: http.CompletedBody,
     ) -> http.Outcome {
-        .Reply(respond(mut req))
+        let response = respond(mut req)
+        // Most responses have no extra headers, which makes this cheap.
+        if response.headers.is_empty() { return .Reply(response) }
+        if response.header(SOCKET_MARK) is .Some(mark) {
+            let .Some(open) = desk else { return .Reply(not_live()) }
+            expect_socket(open, meta, mark)
+            return .Upgrade { head: head_of(response) }
+        }
+        if response.header(STREAM_MARK) is .Some(names) {
+            if !http.SseHub.is_active() { return .Reply(not_live()) }
+            follow_topics(meta.conn_id, names, response)
+            return .Sse {
+                head: head_of(response),
+                config: http.SseConfig { heartbeat_ms: 15_000 },
+            }
+        }
+        .Reply(response)
     }
 
     fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -102,6 +121,75 @@ priv layer Site: http.Exchange needs { http.App } {
             head.headers.set("Connection", "close") ?? ()
         }
     }
+
+    fn on_upgrade(
+        meta: http.RequestMeta,
+        _flight: http.FlightId,
+        move detached: http.DetachedConn,
+    ) -> Option<http.DetachedConn> {
+        match desk {
+            .Some(open) => take_over(open, meta.conn_id.slot, move detached),
+            .None => .Some(move detached),
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+/// The answer of a live route on a server that has no live connections.
+priv fn not_live() -> http.Response {
+    let detail = "This server does not accept live connections."
+    ApiError.new(503, detail).to_response()
+}
+
+/// Remembers a socket until its handshake response has been sent.
+priv fn expect_socket(desk: Desk, meta: http.RequestMeta, mark: str) {
+    // The mark starts with a letter, so that it is never empty.
+    let state = decoded(mark[1..])
+    desk.accepted.with { mut map =>
+        let _ = map.insert(
+            meta.conn_id.slot,
+            new_socket(meta.route_id, state),
+        )
+    }
+}
+
+/// Decodes the text of a mark that this package has written.
+priv fn decoded(text: str) -> str {
+    let bytes = std.enc.base64_decode_vec(text, .UrlNoPad) ?? return ""
+    std.bytes.to_str(bytes.view_of()) ?? ""
+}
+
+/// Subscribes a connection to its topics and queues its first events.
+priv fn follow_topics(
+    conn: http.ConnId,
+    names: str,
+    response: http.Response,
+) needs { http.SseHub } {
+    let topics: Vec<str> = std.json.decode<Vec<str>>(decoded(names)) ?? []
+    for topic in topics { let _ = http.SseHub.subscribe(conn, topic) }
+    let body = std.bytes.to_str(response.body.as_bytes()) ?? "[]"
+    let first: Vec<Event> = std.json.decode<Vec<Event>>(body) ?? []
+    for event in first {
+        let Event { name, id, data } = event.clone()
+        let frame = http.SseFrame { event: name, id, data }
+        let _ = http.SseHub.push_to(conn, frame)
+    }
+}
+
+/// Returns the head of a live response, with the headers of middleware.
+priv fn head_of(response: http.Response) -> http.ResponseHead {
+    let head = http.ResponseHead.new(response.status)
+    for line in response.headers.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        let name = line[0..colon].clone()
+        if name == SOCKET_MARK || name == STREAM_MARK { continue }
+        let value = line[colon + 1..].trim().clone()
+        head.headers.append(name, value) ?? ()
+    }
+    head
 }
 
 /// Passes requests of blocking routes to the threads of `pool`.

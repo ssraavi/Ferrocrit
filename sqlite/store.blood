@@ -39,6 +39,10 @@ priv struct Store {
     /// the warmest. Each is in a list of its own, which is cheap to move.
     priv readers: std.sync.Mutex<Vec<Vec<Connection>>>,
     priv reader_count: std.sync.Atomic<u64>,
+    /// Number of the last transaction.
+    priv last_tx: std.sync.Atomic<u64>,
+    /// The running transaction; 0 for none.
+    priv open_tx: std.sync.Atomic<u64>,
 }
 
 /// Opens the writer and prepares the pool.
@@ -52,6 +56,8 @@ priv fn open_store(path: str, options: OpenOptions) -> Store
         queue: new_queue(),
         readers: std.sync.Mutex.new(Vec.new_linear<Vec<Connection>>()),
         reader_count: std.sync.Atomic.new(0u64),
+        last_tx: std.sync.Atomic.new(0u64),
+        open_tx: std.sync.Atomic.new(0u64),
     }
 }
 
@@ -144,10 +150,18 @@ priv fn empty_connection(mut slot: Vec<Connection>) needs { std.sys.Fs } {
 /// Runs a statement on the writer, committing it on its own.
 priv fn write_alone(store: Store, text: str, params: [sql.Val]) -> Written
     needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
-    let result = store.writer.with { mut slot =>
+    take_turn(store)?
+    let result = on_writer(store, text, params)
+    hand_over(store)
+    result?
+}
+
+/// Runs a statement on the writer; the caller has its turn.
+priv fn on_writer(store: Store, text: str, params: [sql.Val])
+    -> Result<Written, sql.Error> needs { std.sys.Clock, std.sys.Fs } {
+    store.writer.with { mut slot =>
         try write_in(store, mut slot, text, params)
     }
-    result?
 }
 
 /// Runs a statement while holding the writer.
@@ -222,9 +236,11 @@ priv fn open_reader(path: str, options: OpenOptions) -> Connection
 /// Runs several statements on the writer.
 priv fn run_script(store: Store, text: str)
     needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    take_turn(store)?
     let result = store.writer.with { mut slot =>
         try script_in(store, mut slot, text)
     }
+    hand_over(store)
     result?
 }
 

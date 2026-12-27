@@ -15,6 +15,11 @@ priv struct Uses {
     priv read_present: std.meta.Def,
     priv replace: std.meta.Def,
     priv take: std.meta.Def,
+    priv check_pattern: std.meta.Def,
+    priv enter_sent: std.meta.Def,
+    priv leave_sent: std.meta.Def,
+    priv write_member: std.meta.Def,
+    priv close_object: std.meta.Def,
 }
 
 /// Resolves the definitions listed by the trait's `uses`.
@@ -30,6 +35,11 @@ priv fn resolve_uses(s: std.meta.Schema) -> Uses fails { std.meta.Refused } {
         read_present: declared(s, "read_present")?,
         replace: declared(s, "replace_default")?,
         take: declared(s, "take")?,
+        check_pattern: declared(s, "check_pattern")?,
+        enter_sent: declared(s, "enter_sent")?,
+        leave_sent: declared(s, "leave_sent")?,
+        write_member: declared(s, "write_member")?,
+        close_object: declared(s, "close_object")?,
     }
 }
 
@@ -114,8 +124,12 @@ priv fn spec_expr(
         | flag_of(f, "le", HAS_LE)?
         | flag_of(f, "multiple_of", HAS_MULTIPLE_OF)?
         | (if email { IS_EMAIL } else { 0 })
+        | (if std.meta.attr_bool(f.attrs, "url")? { IS_URL } else { 0 })
+        | flag_of(f, "pattern", HAS_PATTERN)?
     let key = f.name.clone()
     let alias = std.meta.attr_str(f.attrs, "alias", "")?
+    let output = std.meta.attr_str(f.attrs, "output", "")?
+    let pattern = std.meta.attr_str(f.attrs, "pattern", "")?
     let required = !is_optional(s, f)
     let min_length = length_of(f, "min_length")?
     let max_length = length_of(f, "max_length")?
@@ -127,6 +141,8 @@ priv fn spec_expr(
     let inits: Vec<std.meta.FieldInit> = [
         init("key", quote { $key }),
         init("alias", quote { $alias }),
+        init("output", quote { $output }),
+        init("pattern", quote { $pattern }),
         init("required", quote { $required }),
         init("flags", quote { $flags }),
         init("min_length", quote { $min_length }),
@@ -215,6 +231,7 @@ priv fn read_body(
             value: quote { $read::<$(f.ty)>($input, mut $ctx, $spec) },
         })
         let slot = std.meta.local(mut b, name)
+        push_checks(mut b, s, uses, f, i, slot, mut steps)?
         if has_default {
             let target = std.meta.field_expr(mut b, model, f.name)
             let replace = uses.replace
@@ -235,14 +252,159 @@ priv fn read_body(
         expr: quote { $leave($input, mut $ctx, [..$known], $previous) },
     })
     let record = std.meta.quote_record(mut b, s.target, inits)
-    if defaults.is_empty() { return std.meta.seq(mut b, steps, record) }
+    let header = std.meta.def_attrs(s, s.target)
+    let check = std.meta.attr_fn(header, "check")?
+    if defaults.is_empty() && check is .None {
+        return std.meta.seq(mut b, steps, record)
+    }
     steps.push(std.meta.Step.Let {
         name: "model",
         ty: target_ty,
         value: record,
     })
     for step in defaults { steps.push(step.clone()) }
+    if check is .Some(function) {
+        steps.push(std.meta.Step.Do {
+            expr: quote { $function($model, mut $ctx) },
+        })
+    }
     std.meta.seq(mut b, steps, model)
+}
+
+/// Returns the position of field `index` among the fields with a pattern.
+priv fn pattern_rank(fields: Vec<std.meta.Field>, index: u64) -> u64
+    fails { std.meta.Refused } {
+    let rank: u64 = 0
+    for i in 0..index {
+        if std.meta.has_attr(fields[i].attrs, "pattern")? { rank += 1 }
+    }
+    rank
+}
+
+/// Adds the steps that check a field's pattern and custom rule.
+priv fn push_checks(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: Uses,
+    f: std.meta.Field,
+    index: u64,
+    slot: std.meta.Expr,
+    mut steps: Vec<std.meta.Step>,
+) fails { std.meta.Refused } {
+    let input = std.meta.param(mut b, 0)
+    let ctx = std.meta.param(mut b, 1)
+    if std.meta.has_attr(f.attrs, "pattern")? {
+        // The first item of the plan holds the patterns in field order.
+        let rank = pattern_rank(model_fields(s)?, index)?
+        let compiled = std.meta.push_expr(mut b, std.meta.ExprNode.Def {
+            target: std.meta.emitted_def(0),
+        })
+        let spec = spec_expr(mut b, s, uses, f)?
+        let check = uses.check_pattern
+        steps.push(std.meta.Step.Do {
+            expr: quote { 
+                $check($input, mut $ctx, $spec, $compiled, $rank)
+             },
+        })
+    }
+    if std.meta.attr_fn(f.attrs, "check")? is .Some(rule) {
+        let spec = spec_expr(mut b, s, uses, f)?
+        let enter = uses.enter_sent
+        let leave = uses.leave_sent
+        let bind = std.meta.bind_pat(mut b, "found")
+        let found = std.meta.local(mut b, "found")
+        steps.push(std.meta.Step.Do {
+            expr: quote {
+                match $slot {
+                    std.Option.Some { value: $bind } => {
+                        $enter($input, mut $ctx, $spec)
+                        $rule($found, mut $ctx)
+                        $leave(mut $ctx)
+                    }
+                    _ => {}
+                }
+            },
+        })
+    }
+}
+
+/// Builds the constant that holds the model's compiled patterns.
+priv fn pattern_item(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    fields: Vec<std.meta.Field>,
+    option: std.meta.Def,
+) -> std.meta.Item fails { std.meta.Refused } {
+    let compile = declared(s, "compile_pattern")?
+    let matcher = named_ty(
+        mut b,
+        std.meta.declared_use(s, "regex.Matcher")?,
+        [],
+    )
+    let slot = named_ty(mut b, option, [matcher])
+    let list = std.meta.declared_use(s, "std.Vec")?
+    let values: Vec<std.meta.Expr> = []
+    for f in fields {
+        if !std.meta.has_attr(f.attrs, "pattern")? { continue }
+        let text = std.meta.attr_str(f.attrs, "pattern", "")?
+        if compile_pattern(text) is .None {
+            fail refused(f.name, "the pattern is not a valid expression")
+        }
+        values.push(quote { $compile($text) })
+    }
+    std.meta.Item.Const {
+        name: "${std.meta.def_info(s, s.target).name}_PATTERNS",
+        ty: named_ty(mut b, list, [slot]),
+        value: quote { [..$values] },
+    }
+}
+
+/// Builds a named type.
+priv fn named_ty(
+    mut b: std.meta.Builder,
+    def: std.meta.Def,
+    move args: Vec<std.meta.Ty>,
+) -> std.meta.Ty {
+    std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args })
+}
+
+/// Builds the body of `write`: one member per field, then the brace.
+priv fn write_body(
+    mut b: std.meta.Builder,
+    uses: Uses,
+    fields: Vec<std.meta.Field>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let value = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+    let steps: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let name = std.meta.attr_str(f.attrs, "output", f.name)?
+        let start = if i == 0 { "{" } else { "," }
+        let prefix = "$start${std.json.encode(name)}:"
+        let member = std.meta.field_expr(mut b, value, f.name)
+        let write = uses.write_member
+        steps.push(quote {
+            $write::<$(f.ty)>(mut $out, $prefix, $member)
+        })
+    }
+    let close = uses.close_object
+    let end = if fields.is_empty() { "{}" } else { "}" }
+    steps.push(quote { $close(mut $out, $end) })
+    std.meta.block_stmts(mut b, steps)
+}
+
+/// Builds the body of `check`: the model's own rule, if it has one.
+priv fn check_body(mut b: std.meta.Builder, s: std.meta.Schema)
+    -> std.meta.Expr fails { std.meta.Refused } {
+    let header = std.meta.def_attrs(s, s.target)
+    let steps: Vec<std.meta.Expr> = []
+    if std.meta.attr_fn(header, "check")? is .Some(rule) {
+        let value = std.meta.param(mut b, 0)
+        let ctx = std.meta.param(mut b, 1)
+        steps.push(quote { $rule($value, mut $ctx) })
+    }
+    std.meta.block_stmts(mut b, steps)
 }
 
 /// Builds the body of `describe`: one property per field.
@@ -272,6 +434,7 @@ priv fn schema_body(mut b: std.meta.Builder, s: std.meta.Schema, uses: Uses)
     -> std.meta.Expr fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     let name = info.name.clone()
+    let origin = info.path.clone()
     let doc = info.doc.clone()
     let registry = std.meta.param(mut b, 0)
     let config = config_expr(mut b, s, uses)?
@@ -280,10 +443,12 @@ priv fn schema_body(mut b: std.meta.Builder, s: std.meta.Schema, uses: Uses)
         std.meta.TyNode.Named { def: s.target, args: [] },
     )
     let schema = uses.model_schema
-    quote { $schema::<$(target_ty)>(mut $registry, $name, $config, $doc) }
+    quote { $schema::<$(target_ty)>(
+        mut $registry, $name, $origin, $config, $doc,
+    ) }
 }
 
-/// Builds the three trait functions of a model.
+/// Builds the trait functions of a model.
 priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan
     fails { std.meta.Refused } {
     let fields = model_fields(s)?
@@ -291,17 +456,36 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan
     let option = std.meta.declared_use(s, "std.Option")?
     let b = std.meta.builder(s)
     let read = read_body(mut b, s, uses, fields, option)?
+    let write = write_body(mut b, uses, fields)?
     let schema = schema_body(mut b, s, uses)?
     let describe = describe_body(mut b, s, uses, fields)?
-    std.meta.emit(b, [
-        std.meta.ImplFn { name: "read", overflow: .Default, body: read },
-        std.meta.ImplFn { name: "schema", overflow: .Default, body: schema },
-        std.meta.ImplFn {
-            name: "describe",
-            overflow: .Default,
-            body: describe,
+    let fns: Vec<std.meta.ImplFn> = [
+        impl_fn("read", read),
+        impl_fn("write", write),
+        impl_fn("check", check_body(mut b, s)?),
+        impl_fn("schema", schema),
+        impl_fn("describe", describe),
+    ]
+    let patterns = pattern_item(mut b, s, fields, option)?
+    let items: Vec<std.meta.Item> = [
+        patterns,
+        std.meta.Item.Impl {
+            trait_def: s.trait_def,
+            self_type: named_ty(mut b, s.target, []),
+            fns,
         },
-    ])
+    ]
+    std.meta.DerivePlan.Items {
+        types: b.types,
+        pats: b.pats,
+        exprs: b.exprs,
+        items,
+    }
+}
+
+/// Wraps a function body for the generated impl.
+priv fn impl_fn(name: str, body: std.meta.Expr) -> std.meta.ImplFn {
+    std.meta.ImplFn { name: name.clone(), overflow: .Default, body }
 }
 
 /// Entry point named by `@deriver` on [[Validate]].

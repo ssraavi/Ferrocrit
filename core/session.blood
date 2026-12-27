@@ -1,0 +1,139 @@
+/// Sessions kept in a signed cookie.
+///
+/// The client can read a session but not change it. Store an id, not a
+/// secret.
+namespace ferro.core
+
+/// How sessions are signed and stored.
+pub struct SessionConfig {
+    /// Key for the signature: at least 32 random bytes, kept secret.
+    /// The `secret` command of `ferro.cli` prints one.
+    pub secret: str,
+    /// Older keys that are still accepted, so that a key can be replaced.
+    pub old_secrets: Vec<str> = [],
+    pub cookie: str = "session",
+    /// Seconds until a session ends after it was last saved.
+    pub max_age: u64 = 1_209_600,
+    /// Sends the cookie only over HTTPS. Browsers treat `localhost` as safe.
+    pub secure: bool = true,
+}
+
+/// Shortest key that is accepted, in bytes.
+priv const MIN_SECRET: u64 = 32
+
+/// The values of one session.
+@derive(Eq, Show)
+pub struct Session {
+    priv values: std.BTreeMap<str, str>,
+}
+
+/// Creates a session without values.
+pub fn Session.new() -> Session { Session { values: std.BTreeMap.new() } }
+
+/// Returns a value.
+pub fn Session.get(session: Session, name: str) -> Option<str> {
+    session.values.get_cloned(name)
+}
+
+/// Stores a value.
+pub fn Session.set(mut session: Session, name: str, value: str) {
+    session.values.insert(name.clone(), value.clone())
+}
+
+/// Removes a value.
+pub fn Session.remove(mut session: Session, name: str) {
+    let _ = session.values.remove(name)
+}
+
+/// Removes every value, which logs the client out once it is saved.
+pub fn Session.clear(mut session: Session) { session.values.clear() }
+
+/// Fails with 500 when the key is too short to be safe.
+priv fn check_secret(config: SessionConfig) fails { ApiError } {
+    if config.secret.len() < MIN_SECRET { fail ApiError.internal() }
+}
+
+/// Reads the session of a request.
+///
+/// Args:
+///     req: The request.
+///     config: The settings it was saved with.
+///
+/// Returns:
+///     The session; an empty one when the cookie is missing, expired or
+///     not signed by the application.
+pub fn load_session(req: http.Request, config: SessionConfig) -> Session
+    needs { std.sys.Clock } fails { ApiError } {
+    check_secret(config)?
+    let sent = cookie(req, config.cookie) ?? return Session.new()
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let keys = config.old_secrets.clone()
+    keys.push(config.secret.clone())
+    for key in keys {
+        if http.Cookie.verify(key, sent) is .Some(payload) {
+            return read_payload(config, payload, now) ?? Session.new()
+        }
+    }
+    Session.new()
+}
+
+/// Reads `cookie.expiry.values`, unless it has expired.
+priv fn read_payload(config: SessionConfig, payload: str, now: i64)
+    -> Option<Session> {
+    let parts = payload.split(".")
+    // The name keeps a value signed for another cookie from being used here.
+    if parts.len() != 3 || parts[0] != config.cookie { return .None }
+    let expiry = std.num.parse_i64(parts[1]) ?? return .None
+    if expiry <= now { return .None }
+    let bytes = std.enc.base64_decode_vec(parts[2], .UrlNoPad)
+        ?? return .None
+    let value = std.json.Value.parse_bytes(bytes.view_of()) ?? return .None
+    let ctx = ferro.validation.Context.for_json("")
+    let read = try ferro.validation.parse_value<std.BTreeMap<str, str>>(
+        value,
+        mut ctx,
+    )
+    match move read {
+        .Ok(values) => .Some(Session { values }),
+        .Err(_) => .None,
+    }
+}
+
+/// Adds a session to a response.
+///
+/// Args:
+///     response: The response to extend.
+///     session: The session; an empty one deletes the cookie.
+///     config: The settings.
+///
+/// Returns:
+///     The response; fails with 500 when the session is too large for a
+///     cookie.
+pub fn save_session(
+    move response: http.Response,
+    session: Session,
+    config: SessionConfig,
+) -> http.Response needs { std.sys.Clock } fails { ApiError } {
+    check_secret(config)?
+    let ends = session.values.is_empty()
+    let age = if ends { 0u64 } else { config.max_age }
+    let value = ""
+    if !ends {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let text = ferro.validation.to_json(session.values)
+        let data = std.enc.base64_str(text, .UrlNoPad)
+        let expiry = now + age.to_i64()
+        value = http.Cookie.sign(
+            config.secret,
+            "${config.cookie}.$expiry.$data",
+        )
+    }
+    let header = http.Cookie.format(config.cookie, value, http.CookieOptions {
+        secure: config.secure,
+        max_age: .Some(age),
+    })
+    // Browsers drop cookies that are larger than this.
+    let text = header ?? fail ApiError.internal()
+    if text.len() > 4096 { fail ApiError.internal() }
+    response.with_added_header("Set-Cookie", text)
+}

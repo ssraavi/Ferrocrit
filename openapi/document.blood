@@ -19,6 +19,16 @@ pub enum DocumentError {
     DuplicateOperation { method: str, path: str },
     /// Two operations share an `operationId`.
     DuplicateOperationId { id: str },
+    /// Two different types use the same schema name.
+    DuplicateSchema { name: str },
+    /// An operation documents the same status twice.
+    DuplicateResponse { path: str, status: u16 },
+    /// Two security schemes share a name.
+    DuplicateScheme { name: str },
+    /// An operation requires a security scheme that was never added.
+    UnknownScheme { path: str, name: str },
+    /// An example is not valid JSON.
+    InvalidExample { path: str, name: str },
 }
 
 /// One operation: a method on a path, with its inputs and outputs.
@@ -31,6 +41,10 @@ pub struct Operation {
     pub id: str = "",
     /// One-line description.
     pub summary: str = "",
+    /// Longer description; Markdown.
+    pub description: str = "",
+    /// Whether clients should stop using it.
+    pub deprecated: bool = false,
     /// Groups shown by documentation pages.
     pub tags: Vec<str> = [],
     /// Status of the successful response.
@@ -43,6 +57,31 @@ pub struct Operation {
     pub request: Option<Content> = .None,
     /// Path and query parameters, as JSON objects.
     pub parameters: Vec<str> = [],
+    /// Further responses, besides the successful one.
+    pub responses: Vec<ResponseDoc> = [],
+    /// Credentials that are accepted; none when empty.
+    pub security: Vec<Requirement> = [],
+}
+
+/// A documented response.
+@derive(Eq, Show)
+pub struct ResponseDoc {
+    /// HTTP status code.
+    pub status: u16,
+    /// When the server answers this way.
+    pub description: str,
+    /// Media type and schema; `.None` without a body.
+    pub content: Option<Content> = .None,
+}
+
+/// A named example of a body.
+@derive(Eq, Show)
+pub struct Example {
+    pub name: str,
+    /// One-line description.
+    pub summary: str = "",
+    /// JSON text, or plain text for other media types.
+    pub value: str,
 }
 
 /// A media type and the JSON Schema of its content.
@@ -50,10 +89,17 @@ pub struct Operation {
 pub struct Content {
     pub media_type: str,
     pub schema: str,
+    pub examples: Vec<Example> = [],
+}
+
+/// Returns whether the content is JSON.
+pub fn Content.is_json(content: Content) -> bool {
+    content.media_type.ends_with("json")
 }
 
 /// Name and schema of the problem document used for errors.
 priv const PROBLEM: str = "Problem"
+priv const PROBLEM_ORIGIN: str = "ferro.openapi.Problem false"
 priv const PROBLEM_SCHEMA: str = r#"{"type":"object","properties":{"type":{"type":"string"},"title":{"type":"string"},"status":{"type":"integer"},"detail":{"type":"string"},"errors":{},"code":{"type":"string"}},"required":["type","title","status"]}"#
 
 /// Collects operations that share one schema registry.
@@ -61,6 +107,8 @@ pub struct Document {
     pub info: Info,
     pub registry: ferro.validation.SchemaRegistry,
     pub operations: Vec<Operation>,
+    /// Security schemes by name.
+    pub schemes: Vec<(str, SecurityScheme)>,
 }
 
 /// Starts a document.
@@ -75,7 +123,17 @@ pub fn Document.new(move info: Info) -> Document {
         info,
         registry: ferro.validation.SchemaRegistry.new(),
         operations: [],
+        schemes: [],
     }
+}
+
+/// Declares a security scheme that operations can require by name.
+pub fn Document.add_scheme(
+    mut document: Document,
+    name: str,
+    move scheme: SecurityScheme,
+) {
+    document.schemes.push((name.clone(), move scheme))
 }
 
 /// Adds an operation.
@@ -84,7 +142,8 @@ pub fn Document.new(move info: Info) -> Document {
 ///     document: The document to extend.
 ///     operation: The operation; its schemas must use `document.registry`.
 pub fn Document.add(mut document: Document, move operation: Operation) {
-    if operation.fallible && document.registry.begin(PROBLEM) {
+    if operation.fallible
+        && document.registry.begin(PROBLEM, PROBLEM_ORIGIN) {
         document.registry.define(PROBLEM, PROBLEM_SCHEMA.clone())
     }
     document.operations.push(move operation)
@@ -118,9 +177,13 @@ pub fn parameter_json(
 ///     document: The described API.
 ///
 /// Returns:
-///     The document; fails on duplicate operations or operation ids.
+///     The document; fails when names collide or a reference is missing.
 pub fn Document.to_json(document: Document) -> str fails { DocumentError } {
     document.check_unique()?
+    document.check_names()?
+    document.check_operations()?
+    let registry = document.registry.clone()
+    let renames = registry.settle()
     let order: Vec<u64> = []
     for i in 0..document.operations.len() { order.push(i) }
     let ops = document.operations.view_of()
@@ -138,16 +201,100 @@ pub fn Document.to_json(document: Document) -> str fails { DocumentError } {
             out.push(std.json.encode(op.path))
             out.push(":{")
         }
-        push_operation(mut out, op)
+        let text = ""
+        push_operation(mut text, op)
+        out.push(ferro.validation.rename(text, renames))
     }
     if order.len() > 0 { out.push("}") }
     out.push("}")
-    let schemas = document.registry.components_json()
-    if schemas != "{}" {
-        out.push(",\"components\":{\"schemas\":$schemas}")
-    }
+    push_components(
+        mut out,
+        registry.components_json(),
+        document.schemes,
+    )
     out.push("}")
     out
+}
+
+/// Appends the `components` member unless it would be empty.
+priv fn push_components(
+    mut out: str,
+    schemas: str,
+    schemes: Vec<(str, SecurityScheme)>,
+) {
+    let parts: Vec<str> = []
+    if schemas != "{}" { parts.push("\"schemas\":$schemas") }
+    if !schemes.is_empty() {
+        let text = ""
+        push_schemes(mut text, schemes)
+        parts.push(text)
+    }
+    if parts.is_empty() { return }
+    out.push(",\"components\":{")
+    out.push(std.text.join(parts, ","))
+    out.push("}")
+}
+
+/// Fails when two types share a schema name or two schemes a name.
+priv fn Document.check_names(document: Document) fails { DocumentError } {
+    for name in document.registry.conflicts() {
+        fail DocumentError.DuplicateSchema { name: name.clone() }
+    }
+    let names: Set<str> = Set.new()
+    for (name, _) in document.schemes {
+        if !names.insert(name.clone()) {
+            fail DocumentError.DuplicateScheme { name: name.clone() }
+        }
+    }
+}
+
+/// Checks responses, security requirements and examples.
+priv fn Document.check_operations(document: Document)
+    fails { DocumentError } {
+    for op in document.operations {
+        let statuses: Set<u16> = Set.new()
+        let _ = statuses.insert(op.status)
+        for response in op.responses {
+            if !statuses.insert(response.status) {
+                fail DocumentError.DuplicateResponse {
+                    path: op.path.clone(),
+                    status: response.status,
+                }
+            }
+            check_examples(op.path, response.content)?
+        }
+        check_examples(op.path, op.request)?
+        check_examples(op.path, op.response)?
+        for requirement in op.security {
+            if !document.has_scheme(requirement.scheme) {
+                fail DocumentError.UnknownScheme {
+                    path: op.path.clone(),
+                    name: requirement.scheme.clone(),
+                }
+            }
+        }
+    }
+}
+
+/// Returns whether a security scheme with this name was added.
+priv fn Document.has_scheme(document: Document, name: str) -> bool {
+    for (known, _) in document.schemes { if known == name { return true } }
+    false
+}
+
+/// Fails unless every example of a JSON body is JSON.
+priv fn check_examples(path: str, content: Option<Content>)
+    fails { DocumentError } {
+    let .Some(found) = content else { return }
+    if !found.is_json() { return }
+    for example in found.examples {
+        if (try std.json.Value.parse(example.value)) is .Err(_) {
+            fail DocumentError.InvalidExample {
+                path: path.clone(),
+                name: example.name.clone(),
+            }
+        }
+    }
 }
 
 /// Fails when two operations share a route or an id.
@@ -193,6 +340,13 @@ priv fn push_operation(mut out: str, op: Operation) {
         out.push(std.json.encode(op.summary))
         out.push(",")
     }
+    if !op.description.is_empty() {
+        out.push("\"description\":")
+        out.push(std.json.encode(op.description))
+        out.push(",")
+    }
+    if op.deprecated { out.push("\"deprecated\":true,") }
+    push_security(mut out, op.security)
     if !op.id.is_empty() {
         out.push("\"operationId\":")
         out.push(std.json.encode(op.id))
@@ -218,6 +372,7 @@ priv fn push_operation(mut out: str, op: Operation) {
         push_content(mut out, content)
     }
     out.push("}")
+    for response in op.responses { push_response(mut out, response) }
     if op.fallible {
         out.push(",\"default\":{\"description\":")
         out.push("\"Error (RFC 7807 problem details)\",")
@@ -234,5 +389,42 @@ priv fn push_operation(mut out: str, op: Operation) {
 priv fn push_content(mut out: str, content: Content) {
     out.push("\"content\":{\"${content.media_type}\":{\"schema\":")
     out.push(content.schema)
+    push_examples(mut out, content)
     out.push("}}")
+}
+
+/// Appends `,"404":{...}` for one further response.
+priv fn push_response(mut out: str, response: ResponseDoc) {
+    out.push(",\"${response.status}\":{\"description\":")
+    out.push(std.json.encode(response.description))
+    if response.content is .Some(content) {
+        out.push(",")
+        push_content(mut out, content)
+    }
+    out.push("}")
+}
+
+/// Appends `,"examples":{...}` when the content has any.
+priv fn push_examples(mut out: str, content: Content) {
+    if content.examples.is_empty() { return }
+    out.push(",\"examples\":{")
+    for i in 0..content.examples.len() {
+        let example = content.examples[i]
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(example.name))
+        out.push(":{")
+        if !example.summary.is_empty() {
+            out.push("\"summary\":")
+            out.push(std.json.encode(example.summary))
+            out.push(",")
+        }
+        out.push("\"value\":")
+        out.push(if content.is_json() {
+            example.value.clone()
+        } else {
+            std.json.encode(example.value)
+        })
+        out.push("}")
+    }
+    out.push("}")
 }

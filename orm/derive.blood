@@ -25,10 +25,12 @@ priv fn flags_of(f: std.meta.Field) -> u64 fails { std.meta.Refused } {
     let key = std.meta.attr_bool(f.attrs, "primary_key")?
     let auto = std.meta.attr_bool(f.attrs, "auto")?
     let unique = std.meta.attr_bool(f.attrs, "unique")?
+    let index = std.meta.attr_bool(f.attrs, "index")?
     if auto && !key { fail refused(f.name, "auto needs primary_key") }
     (if key { IS_PRIMARY_KEY } else { 0 })
         | (if auto { IS_AUTO } else { 0 })
         | (if unique { IS_UNIQUE } else { 0 })
+        | (if index { IS_INDEXED } else { 0 })
 }
 
 /// Fails unless every ordering term names a field.
@@ -45,7 +47,21 @@ priv fn check_ordering(ordering: str, fields: Vec<std.meta.Field>)
     }
 }
 
-/// Builds the six trait functions for a model.
+/// Reads the foreign key of a field, as target and action.
+priv fn reference_of(f: std.meta.Field) -> (str, str)
+    fails { std.meta.Refused } {
+    let target = std.meta.attr_str(f.attrs, "references", "")?
+    let action = std.meta.attr_str(f.attrs, "on_delete", "restrict")?
+    if !target.is_empty() && target.split(".").len() != 2 {
+        fail refused(f.name, "write references: \"table.column\"")
+    }
+    if !(action is "restrict" | "cascade" | "set_null") {
+        fail refused(f.name, "on_delete is restrict, cascade or set_null")
+    }
+    (target, action)
+}
+
+/// Builds the trait functions for a model.
 priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan
     fails { std.meta.Refused } {
     let fields = model_fields(s)?
@@ -57,6 +73,9 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan
     let define = std.meta.declared_use(s, "ferro.orm.column_def")?
     let assign_fn = std.meta.declared_use(s, "ferro.orm.assign")?
     let parse = std.meta.declared_use(s, "ferro.orm.parse_ordering")?
+    let refer_fn = std.meta.declared_use(s, "ferro.orm.refer")?
+    let limit_fn = std.meta.declared_use(s, "ferro.orm.limit_length")?
+    let val_fn = std.meta.declared_use(s, "ferro.orm.val")?
     let next = std.meta.declared_use(s, "ferro.orm.Cells.next")?
     let b = std.meta.builder(s)
     let row = std.meta.param(mut b, 0)
@@ -65,6 +84,7 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan
     let steps: Vec<std.meta.Step> = []
     let inits: Vec<std.meta.FieldInit> = []
     let key = ""
+    let keys: Vec<std.meta.Expr> = []
     for f in fields {
         let name = f.name.clone()
         let flags = flags_of(f)?
@@ -80,7 +100,17 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan
             name: name.clone(),
             value: quote { move $cell },
         })
-        columns.push(quote { $define::<$(f.ty)>($name, $flags) })
+        let column = quote { $define::<$(f.ty)>($name, $flags) }
+        let (target, action) = reference_of(f)?
+        if !target.is_empty() {
+            column = quote { $refer_fn($column, $target, $action) }
+        }
+        let length = std.meta.attr_int(f.attrs, "max_length", 0)?
+        if length > 0 {
+            let limit = length.to_u64()
+            column = quote { $limit_fn($column, $limit) }
+        }
+        columns.push(column)
         if flags & IS_AUTO == 0 {
             let value = std.meta.field_expr(mut b, row, f.name)
             values.push(quote { $assign_fn::<$(f.ty)>($name, $value) })
@@ -90,6 +120,8 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan
                 fail refused(f.name, "a model has one primary key")
             }
             key = f.name.clone()
+            let member = std.meta.field_expr(mut b, row, f.name)
+            keys.push(quote { $val_fn::<$(f.ty)>($member) })
         }
     }
     if key.is_empty() { fail refused("", "mark one field primary_key") }
@@ -101,6 +133,7 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan
         impl_fn("columns", quote { [..$columns] }),
         impl_fn("ordering", quote { $parse($ordering) }),
         impl_fn("values", quote { [..$values] }),
+        impl_fn("key_of", keys[0]),
         impl_fn("decode", decode),
     ])
 }

@@ -24,6 +24,26 @@ pub layer Open(path: str, options: OpenOptions): ferro.orm.Backend
     }
 
     fn script(text: str) fails { sql.Error } { run_script(store, text)? }
+
+    fn begin() -> u64 fails { sql.Error } { begin_tx(store)? }
+
+    fn commit(tx: u64) fails { sql.Error } {
+        commit_tx(store, tx)?
+    }
+
+    fn rollback(tx: u64) fails { sql.Error } {
+        rollback_tx(store, tx)?
+    }
+
+    fn fetch_in(tx: u64, text: str, params: [sql.Val]) -> ferro.orm.Cells
+        fails { sql.Error } {
+        write_tx(store, tx, text, params)?.cells
+    }
+
+    fn execute_in(tx: u64, text: str, params: [sql.Val]) -> i64
+        fails { sql.Error } {
+        write_tx(store, tx, text, params)?.changes
+    }
 }
 
 /// A new database in memory, with foreign keys enforced.
@@ -45,6 +65,32 @@ pub layer Memory: ferro.orm.Backend needs { std.sys.Clock }
 
     fn script(text: str) fails { sql.Error } {
         provide { std.sys.Fs.Empty } { run_script(store, text)? }
+    }
+
+    fn begin() -> u64 fails { sql.Error } {
+        provide { std.sys.Fs.Empty } { begin_tx(store)? }
+    }
+
+    fn commit(tx: u64) fails { sql.Error } {
+        provide { std.sys.Fs.Empty } { commit_tx(store, tx)? }
+    }
+
+    fn rollback(tx: u64) fails { sql.Error } {
+        provide { std.sys.Fs.Empty } { rollback_tx(store, tx)? }
+    }
+
+    fn fetch_in(tx: u64, text: str, params: [sql.Val]) -> ferro.orm.Cells
+        fails { sql.Error } {
+        provide { std.sys.Fs.Empty } {
+            write_tx(store, tx, text, params)?.cells
+        }
+    }
+
+    fn execute_in(tx: u64, text: str, params: [sql.Val]) -> i64
+        fails { sql.Error } {
+        provide { std.sys.Fs.Empty } {
+            write_tx(store, tx, text, params)?.changes
+        }
     }
 }
 

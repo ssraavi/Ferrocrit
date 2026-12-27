@@ -1,0 +1,61 @@
+/// The certificate of an HTTPS server.
+namespace ferro.core
+
+/// A certificate chain and its private key, as PEM text.
+pub struct Certificate {
+    /// The server's certificate first, then the intermediate ones.
+    pub chain: str,
+    /// The key, not encrypted: ECDSA P-256, Ed25519 or RSA.
+    pub key: str,
+}
+
+/// Reads a certificate from files.
+///
+/// Args:
+///     chain: Path of the PEM file with the chain.
+///     key: Path of the PEM file with the private key.
+///
+/// Returns:
+///     The certificate; it is checked when the server starts.
+pub fn Certificate.load(chain: str, key: str) -> Certificate
+    needs { std.sys.Fs } fails { ServeError } {
+    Certificate { chain: read_pem(chain)?, key: read_pem(key)? }
+}
+
+/// Reads a PEM file.
+priv fn read_pem(path: str) -> str needs { std.sys.Fs }
+    fails { ServeError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: place, kind } => {
+            fail ServeError.Io(std.sys.IoError { path: place, kind })
+        }
+        std.Malformed { .. } => fail ServeError.Certificate(.BadPem),
+    }
+}
+
+/// Prepares a certificate for handshakes.
+///
+/// Args:
+///     certificate: The certificate.
+///     protocols: Protocols to offer, the preferred one first.
+///
+/// Returns:
+///     The configuration of the TLS server.
+priv fn open_certificate(certificate: Certificate, protocols: Vec<str>)
+    -> tls.TlsServer fails { ServeError } {
+    try {
+        // Without names, the identity serves every host name.
+        let identity = tls.ServerIdentity.from_pem(
+            certificate.chain,
+            certificate.key,
+            [],
+        )?
+        tls.TlsServer.from_config(tls.ServerConfig {
+            identities: [identity],
+            fallback: .Some(0),
+            alpn: protocols.clone(),
+        })?
+    } catch {
+        problem => fail ServeError.Certificate(problem),
+    }
+}

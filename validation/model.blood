@@ -124,6 +124,90 @@ pub fn replace_default<T>(mut slot: T, move value: Option<T>) {
     }
 }
 
+/// Returns the member that sets a field, with the key the client sent.
+priv fn sent_member(input: std.json.Value, spec: FieldSpec)
+    -> Option<(view std.json.Value, str)> from { input } {
+    if input.get_view(spec.key) is .Some(value) {
+        return .Some((value, spec.key.clone()))
+    }
+    if !spec.alias.is_empty() && input.get_view(spec.alias) is .Some(value) {
+        return .Some((value, spec.alias.clone()))
+    }
+    .None
+}
+
+/// Checks the text of a field against its pattern.
+///
+/// Args:
+///     input: The model's object.
+///     ctx: Receives the error, located at the key the client sent.
+///     spec: The field's key and constraints.
+///     patterns: The model's compiled patterns.
+///     index: The position of the field's pattern.
+pub fn check_pattern(
+    input: std.json.Value,
+    mut ctx: Context,
+    spec: FieldSpec,
+    patterns: Vec<Option<regex.Matcher>>,
+    index: u64,
+) {
+    let .Some((value, key)) = sent_member(input, spec) else { return }
+    let .Str { value: raw } = value else { return }
+    let text = transform_text(raw, ctx.config())
+    if patterns[index] is .Some(matcher) && regex.is_match(matcher, text) {
+        return
+    }
+    ctx.enter(.Key(key))
+    ctx.error(
+        "string_pattern_mismatch",
+        "should match the pattern `${spec.pattern}`",
+    )
+    ctx.leave()
+}
+
+/// Enters the key a field was sent under, for its custom check.
+///
+/// Args:
+///     input: The model's object.
+///     ctx: The validation run.
+///     spec: The field's key and constraints.
+pub fn enter_sent(input: std.json.Value, mut ctx: Context, spec: FieldSpec) {
+    ctx.enter(.Key(match sent_member(input, spec) {
+        .Some((_, key)) => key,
+        .None => spec.input_name(),
+    }))
+}
+
+/// Leaves the key entered with [[enter_sent]].
+pub fn leave_sent(mut ctx: Context) { ctx.leave() }
+
+/// Appends one member of a model's output.
+///
+/// Args:
+///     out: Receives the JSON text.
+///     prefix: The separator and the encoded key.
+///     value: The field.
+pub fn write_member<T: Validate>(mut out: str, prefix: str, value: T) {
+    out.push(prefix)
+    Validate.write<T>(value, mut out)
+}
+
+/// Ends the output of a model.
+pub fn close_object(mut out: str, end: str) { out.push(end) }
+
+/// Encodes a value as JSON, under the names of the output.
+///
+/// Args:
+///     value: The value to encode.
+///
+/// Returns:
+///     The JSON text.
+pub fn to_json<T: Validate>(value: T) -> str {
+    let out = std.text.with_capacity(256)
+    Validate.write<T>(value, mut out)
+    out
+}
+
 /// Reads and checks a present field at `sent_as`.
 priv fn read_at<T: Validate>(
     value: std.json.Value,

@@ -1,0 +1,311 @@
+/// Checks of the ORM that every database has to pass.
+namespace tests.databases
+
+@derive(ferro.orm.Model, Eq, Show)
+@ferro.orm.Model(table: "authors", ordering: "id")
+struct Author {
+    @ferro.orm.Model(primary_key: true, auto: true)
+    id: i64 = 0,
+    @ferro.orm.Model(unique: true)
+    name: str,
+}
+
+@derive(ferro.orm.Model, Eq, Show)
+@ferro.orm.Model(table: "posts", ordering: "id")
+struct Post {
+    @ferro.orm.Model(primary_key: true, auto: true)
+    id: i64 = 0,
+    @ferro.orm.Model(references: "authors.id", on_delete: "cascade")
+    author_id: Option<i64>,
+    @ferro.orm.Model(index: true)
+    title: str,
+    likes: i64,
+}
+
+/// Creates both tables: Ann has posts of 1, 2 and 3 likes, Bob one of 10,
+/// Cid none, and one post has no author.
+priv fn seed_blog() needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    ferro.orm.create_tables([
+        ferro.orm.table_def<Author>(),
+        ferro.orm.table_def<Post>(),
+    ])?
+    let names: Vec<Author> = [Author { name: "Ann" }, Author { name: "Bob" },
+        Author { name: "Cid" }]
+    assert ferro.orm.objects<Author>().bulk_create(names)? == 3
+    let posts: Vec<Post> = []
+    for likes in 1i64..=3 {
+        posts.push(Post { author_id: .Some(1), title: "a$likes", likes })
+    }
+    posts.push(Post { author_id: .Some(2), title: "b", likes: 10 })
+    posts.push(Post { author_id: .None, title: "lost", likes: 0 })
+    assert ferro.orm.objects<Post>().bulk_create(posts)? == 5
+}
+
+/// Finds an author by name.
+priv fn author(name: str) -> Author needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    let same = ferro.orm.col("name").eq(name)
+    ferro.orm.objects<Author>().get(same)?
+}
+
+/// Checks joins, related rows, subqueries and prefetching.
+priv fn check_relations() needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    seed_blog()?
+    let posts = ferro.orm.objects<Post>()
+    let of_ann = ferro.orm.join<Post, Author>(posts.clone(), "author_id")
+        .filter(ferro.orm.field<Author>("name").eq("Ann"))
+    assert of_ann.count()? == 3
+    assert of_ann.all()?[0].title == "a1"
+    let pairs = ferro.orm.with_related<Post, Author>(
+        posts.clone().filter(ferro.orm.col("likes").ge(3i64)),
+        "author_id",
+    )?
+    assert pairs.len() == 2
+    assert pairs[1].0.title == "b" && pairs[1].1.name == "Bob"
+    let every = ferro.orm.with_optional<Post, Author>(
+        posts.clone(),
+        "author_id",
+    )?
+    assert every.len() == 5
+    assert every[4].1 is .None
+    let authors = ferro.orm.objects<Author>()
+    let writers = ferro.orm.join_children<Author, Post>(
+        authors.clone(),
+        "author_id",
+    ).distinct()
+    assert writers.count()? == 2
+    let popular = posts.clone().filter(ferro.orm.col("likes").gt(5i64))
+    let of_popular = authors.clone().filter(
+        ferro.orm.col("id").in_query(popular.only("author_id")),
+    )
+    assert of_popular.all()?[0].name == "Bob"
+    let own = ferro.orm.Expr.binary(
+        ferro.orm.field<Post>("author_id"),
+        .Eq,
+        ferro.orm.field<Author>("id"),
+    )
+    let silent = authors.clone()
+        .exclude(ferro.orm.exists(posts.clone().filter(own)))
+        .all()?
+    assert silent.len() == 1 && silent[0].name == "Cid"
+    let groups = ferro.orm.children_of<Author, Post>(
+        authors.all()?,
+        posts,
+        "author_id",
+    )?
+    assert groups[0].len() == 3 && groups[1].len() == 1
+    assert groups[2].is_empty()
+}
+
+/// Checks aggregates, groups and window functions.
+priv fn check_reports() needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    seed_blog()?
+    let likes = ferro.orm.col("likes")
+    let total = ferro.orm.objects<Post>()
+        .select([ferro.orm.sum(likes.clone()).cast(.Integer).named("total")])
+        .value<i64>()?
+    assert total == 16
+    let mean = ferro.orm.objects<Post>()
+        .filter(ferro.orm.col("author_id").eq(1i64))
+        .select([ferro.orm.avg(likes.clone()).named("mean")])
+        .value<Option<f64>>()?
+    assert mean is .Some(value) && value == 2.0
+    let nothing = ferro.orm.objects<Post>()
+        .filter(likes.clone().gt(99i64))
+        .select([ferro.orm.max(likes.clone()).named("most")])
+        .value<Option<i64>>()?
+    assert nothing is .None
+    let by_author = ferro.orm.join<Post, Author>(
+        ferro.orm.objects<Post>(),
+        "author_id",
+    ).select([
+        ferro.orm.field<Author>("name").named("author"),
+        ferro.orm.count_rows().named("posts"),
+        ferro.orm.max(likes.clone()).named("most"),
+    ])
+        .order_by([ferro.orm.alias("posts").desc()])
+    let rows = by_author.rows<(str, i64, i64)>()?
+    assert rows == [("Ann", 3i64, 3i64), ("Bob", 1i64, 10i64)]
+    let busy = by_author.having(ferro.orm.count_rows().gt(1i64))
+    assert busy.rows<(str, i64, i64)>()?.len() == 1
+    let ranked = ferro.orm.objects<Post>()
+        .filter(ferro.orm.col("author_id").eq(1i64))
+        .select([
+            ferro.orm.col("title").named(""),
+            ferro.orm.row_number()
+                .over([ferro.orm.col("author_id")], [likes.clone().desc()])
+                .named("place"),
+            ferro.orm.lag(likes.clone(), 1)
+                .over([], [likes.clone().asc()])
+                .named("before"),
+        ])
+        .order_by([ferro.orm.alias("place").asc()])
+        .rows<(str, i64, Option<i64>)>()?
+    assert ranked[0] == ("a3", 1i64, Option<i64>.Some(2))
+    assert ranked[2] == ("a1", 3i64, Option<i64>.None)
+}
+
+/// Checks bulk writes and cursors.
+priv fn check_bulk() needs { ferro.orm.Backend } fails { ferro.orm.Error } {
+    seed_blog()?
+    let authors = ferro.orm.objects<Author>()
+    let many: Vec<Author> = []
+    for i in 0..2500 { many.push(Author { name: "n$i" }) }
+    assert authors.bulk_create(many)? == 2500
+    let again: Vec<Author> = [Author { name: "n1" }, Author { name: "new" }]
+    assert authors.create_missing(again)? == 1
+    let refused = try authors.bulk_create([Author { name: "x" },
+        Author { name: "Ann" }])
+    assert refused is .Err(.Database(.UniqueViolation))
+    assert authors.count()? == 2504
+    let posts = ferro.orm.objects<Post>().all()?
+    for post in mut posts { post.likes += 100 }
+    assert ferro.orm.objects<Post>().bulk_update(posts, ["likes"])? == 5
+    assert ferro.orm.objects<Post>().all()?[3].likes == 110
+    let cursor = authors.cursor(1000)
+    let seen: u64 = 0
+    let batches: u64 = 0
+    loop {
+        let batch = cursor.next()?
+        if batch.is_empty() { break }
+        seen += batch.len()
+        batches += 1
+    }
+    assert seen == 2504 && batches == 3
+}
+
+/// Checks that an upsert overwrites by a unique column.
+priv fn check_upsert() needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    ferro.orm.create_tables([ferro.orm.table_def<Stock>()])?
+    let stock = ferro.orm.objects<Stock>()
+    let _ = stock.upsert(
+        [Stock { sku: "a", amount: 1 }, Stock { sku: "b", amount: 2 }],
+        ["sku"],
+        ["amount"],
+    )?
+    let _ = stock.upsert([Stock { sku: "a", amount: 9 }], ["sku"], [
+        "amount",
+    ])?
+    assert stock.count()? == 2
+    assert stock.get(ferro.orm.col("sku").eq("a"))?.amount == 9
+}
+
+@derive(ferro.orm.Model)
+@ferro.orm.Model(table: "stock")
+struct Stock {
+    @ferro.orm.Model(primary_key: true)
+    sku: str,
+    amount: i64,
+}
+
+/// Raised to undo a transaction.
+@derive(Copy, Eq, Show)
+struct Stop {}
+
+/// Adds an author, then fails when told to.
+priv fn add_author(name: str, stops: bool) needs { ferro.orm.Backend }
+    fails { ferro.orm.Error, Stop } {
+    let _ = ferro.orm.objects<Author>().create(Author { name: name.clone() })?
+    if stops { fail Stop {} }
+}
+
+/// Adds two authors; the second one is undone.
+priv fn add_nested() needs { ferro.orm.Backend }
+    fails { ferro.orm.Error, Stop } {
+    add_author("outer", false)?
+    let inner = try {
+        ferro.orm.atomic { tx =>
+            provide { ferro.orm.InTx(tx) } { add_author("inner", true)? }
+        }?
+        true
+    } catch {
+        Stop {} => false,
+        problem => fail problem,
+    }
+    assert !inner
+    add_author("after", false)?
+}
+
+/// Checks commits, rollbacks and savepoints.
+priv fn check_transactions() needs { ferro.orm.Backend }
+    fails { ferro.orm.Error, Stop } {
+    seed_blog()?
+    ferro.orm.atomic { tx =>
+        provide { ferro.orm.InTx(tx) } { add_author("kept", false)? }
+    }?
+    let undone = try {
+        ferro.orm.atomic { tx =>
+            provide { ferro.orm.InTx(tx) } { add_author("gone", true)? }
+        }?
+        false
+    } catch {
+        Stop {} => true,
+        problem => fail problem,
+    }
+    assert undone
+    ferro.orm.atomic { tx =>
+        provide { ferro.orm.InTx(tx) } { add_nested()? }
+    }?
+    let names: Vec<str> = []
+    for row in ferro.orm.objects<Author>().all()? {
+        names.push(row.name.clone())
+    }
+    assert names == ["Ann", "Bob", "Cid", "kept", "outer", "after"]
+}
+
+/// Reads the likes of a post and stores the changed number.
+priv fn add_likes(id: i64, change: i64) needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    let same = ferro.orm.col("id").eq(id)
+    let posts = ferro.orm.objects<Post>().filter(same.clone())
+    let post = posts.clone().for_update().get(same)?
+    let _ = posts.update([ferro.orm.assign("likes", post.likes + change)])?
+}
+
+/// Two migrations of a small schema.
+priv fn history() -> Vec<ferro.orm.Migration> {
+    [
+        ferro.orm.Migration {
+            version: 1,
+            name: "create",
+            up: ["CREATE TABLE things (id INTEGER PRIMARY KEY)"],
+            down: ["DROP TABLE things"],
+        },
+        ferro.orm.Migration {
+            version: 2,
+            name: "fill",
+            up: ["INSERT INTO things VALUES (1)",
+                "INSERT INTO things VALUES (2)"],
+            down: ["DELETE FROM things"],
+        },
+    ]
+}
+
+/// Checks that missing columns are found and added.
+priv fn check_schema() needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    let tables: Vec<ferro.orm.TableDef> = [
+        ferro.orm.table_def<Author>(),
+        ferro.orm.table_def<Post>(),
+    ]
+    let old = ferro.orm.TableDef {
+        name: "authors",
+        columns: [tables[0].columns[0].clone()],
+    }
+    ferro.orm.create_tables([old])?
+    for change in ferro.orm.missing_changes(tables)? {
+        let _ = ferro.orm.Backend.execute(change, []) catch {
+            problem => fail ferro.orm.Error.Database(problem),
+        }
+    }
+    assert ferro.orm.missing_changes(tables)?.is_empty()
+    let names: Vec<Author> = [Author { name: "Ann" }, Author { name: "Bo" }]
+    assert ferro.orm.objects<Author>().bulk_create(names)? == 2
+    let twice = try ferro.orm.objects<Author>()
+        .create(Author { name: "Ann" })
+    assert twice is .Err(.Database(.UniqueViolation))
+}

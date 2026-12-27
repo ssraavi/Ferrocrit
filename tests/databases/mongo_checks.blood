@@ -1,0 +1,78 @@
+/// Checks of the MongoDB driver.
+namespace tests.databases
+
+/// Selects posts by their likes.
+priv fn liked(least: i64) -> ferro.orm.QuerySet<Post> {
+    ferro.orm.objects<Post>().filter(ferro.orm.col("likes").ge(least))
+}
+
+/// Creates, finds, changes and removes documents.
+priv fn check_mongo() needs { ferro.mongo.Server }
+    fails { ferro.orm.Error } {
+    ferro.mongo.create_indexes<Author>()?
+    ferro.mongo.create_indexes<Post>()?
+    let authors = ferro.orm.objects<Author>()
+    let ann = ferro.mongo.create(authors, Author { name: "Ann" })?
+    assert ann == Author { id: 1, name: "Ann" }
+    let twice = try ferro.mongo.create(authors, Author { name: "Ann" })
+    assert twice is .Err(.Database(.UniqueViolation))
+    let posts: Vec<Post> = []
+    for i in 0i64..250 {
+        let owner: Option<i64> = if i % 2 == 0 { .Some(1) } else { .None }
+        posts.push(Post { author_id: owner, title: "p$i.é", likes: i })
+    }
+    let all = ferro.orm.objects<Post>()
+    assert ferro.mongo.bulk_create(all, posts)? == 250
+    // More rows than fit into the first batch of a cursor.
+    let stored = ferro.mongo.all(all)?
+    assert stored.len() == 250
+    assert stored[7].id == 8 && stored[7].title == "p7.é"
+    assert stored[7].author_id is .None
+    check_queries(all)?
+    check_changes(all)?
+}
+
+/// Checks filters, ordering, limits and counts.
+priv fn check_queries(all: ferro.orm.QuerySet<Post>)
+    needs { ferro.mongo.Server } fails { ferro.orm.Error } {
+    assert ferro.mongo.count(liked(240))? == 10
+    assert ferro.mongo.count(liked(0).offset(245))? == 5
+    assert ferro.mongo.count(liked(0).limit(0))? == 0
+    assert ferro.mongo.all(liked(0).limit(0))?.is_empty()
+    let top = all.clone()
+        .order_by([ferro.orm.col("likes").desc()])
+        .offset(1)
+        .limit(2)
+    assert ferro.mongo.all(top)?[0].likes == 248
+    let owned = all.clone().exclude(ferro.orm.col("author_id").is_null())
+    assert ferro.mongo.count(owned)? == 125
+    let title = ferro.orm.col("title")
+    let named = all.clone().filter(title.clone().icontains("P24."))
+    assert ferro.mongo.count(named)? == 1
+    let ends = all.clone().filter(title.clone().ends_with("9.é"))
+    assert ferro.mongo.count(ends)? == 25
+    let ids: Vec<i64> = [1, 2, 999]
+    let some = all.clone().filter(ferro.orm.col("id").is_in(ids.view_of()))
+    assert ferro.mongo.count(some)? == 2
+    let one = ferro.mongo.get(all.clone(), ferro.orm.col("id").eq(3i64))?
+    assert one.likes == 2
+    let none = try ferro.mongo.get(all.clone(), title.eq("nope"))
+    assert none is .Err(.DoesNotExist)
+    let many = try ferro.mongo.get(liked(0), ferro.orm.col("likes").ge(1i64))
+    assert many is .Err(.MultipleObjectsReturned)
+    assert ferro.mongo.exists(liked(249))?
+    assert !ferro.mongo.exists(liked(250))?
+}
+
+/// Checks updates and deletes, with and without a limit.
+priv fn check_changes(all: ferro.orm.QuerySet<Post>)
+    needs { ferro.mongo.Server } fails { ferro.orm.Error } {
+    let set = ferro.orm.assign("title", "$$new")
+    let more = ferro.orm.col("likes").binary(.Add, ferro.orm.val(1000i64))
+    let raised = ferro.orm.assign_expr("likes", more)
+    assert ferro.mongo.update(liked(245), [set, raised])? == 5
+    assert ferro.mongo.all(liked(1000))?[0].title == "$$new"
+    assert ferro.mongo.delete(liked(1000).limit(2))? == 2
+    assert ferro.mongo.delete(liked(1000))? == 3
+    assert ferro.mongo.count(all)? == 245
+}

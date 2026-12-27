@@ -1,0 +1,302 @@
+/// Translates ORM expressions to MongoDB.
+namespace ferro.mongo
+
+/// Returns the name under which a column is stored.
+priv fn stored_name(column: str, key: str) -> str {
+    if column == key { "_id" } else { column.clone() }
+}
+
+/// Converts a bound value.
+priv fn from_sql(value: sql.Val) -> Bson fails { sql.Error } {
+    match value {
+        .Null => .Null,
+        .Bool(flag) => .Bool(flag),
+        .Int(number) => .Int(number),
+        .Real(number) => .Real(number),
+        .Text(text) => .Text(text.clone()),
+        .Bytes(bytes) => .Bytes(bytes.clone()),
+        .Ext { .. } => fail sql.Error.Usage,
+    }
+}
+
+/// Converts a stored value for a column of the given kind.
+priv fn to_sql(value: Bson, kind: ferro.orm.ColumnKind) -> sql.Val
+    fails { sql.Error } {
+    match value {
+        .Null => .Null,
+        .Bool(flag) => .Bool(flag),
+        // Other programs may store whole numbers in either form.
+        .Int(number) if kind is .Real => .Real(number.to_f64()),
+        .Real(_) if kind is .Integer => {
+            .Int(value.as_i64() ?? fail sql.Error.Decode)
+        }
+        .Int(number) => .Int(number),
+        .Real(number) => .Real(number),
+        .Text(text) => .Text(text.clone()),
+        .Bytes(bytes) => .Bytes(bytes.clone()),
+        _ => fail sql.Error.Decode,
+    }
+}
+
+/// Builds a document with one member.
+priv fn single(name: str, value: Bson) -> Bson {
+    .Document([(name.clone(), value.clone())])
+}
+
+/// Returns the column an expression names.
+priv fn column_of(e: ferro.orm.Expr, key: str) -> Option<str> {
+    match e {
+        .Column(name) | .Field { name, .. } => .Some(stored_name(name, key)),
+        _ => .None,
+    }
+}
+
+/// Translates conditions that must all hold.
+///
+/// Args:
+///     filters: The conditions.
+///     key: Primary-key column of the model.
+///
+/// Returns:
+///     A query document; fails with `Usage` for what MongoDB cannot do.
+priv fn filter_document(filters: Vec<ferro.orm.Expr>, key: str) -> Bson
+    fails { sql.Error } {
+    if filters.is_empty() { return .Document([]) }
+    let parts: Vec<Bson> = []
+    for filter in filters { parts.push(condition(filter, key)?) }
+    if parts.len() == 1 { return parts[0].clone() }
+    single("$$and", .Array(parts))
+}
+
+/// Translates one condition.
+priv fn condition(e: ferro.orm.Expr, key: str) -> Bson fails { sql.Error } {
+    match e {
+        .All(terms) => filter_document(terms, key)?,
+        .Any(terms) => {
+            let parts: Vec<Bson> = []
+            for term in terms { parts.push(condition(term, key)?) }
+            // MongoDB refuses an empty list; nothing matches it.
+            if parts.is_empty() {
+                return single("$$nor", .Array([.Document([])]))
+            }
+            single("$$or", .Array(parts))
+        }
+        .Not(inner) => {
+            single("$$nor", .Array([condition(inner.view(), key)?]))
+        }
+        .IsNull(inner) => on_column(inner.view(), key, "$$eq", .Null)?,
+        .In { left, values } => {
+            let items: Vec<Bson> = []
+            for value in values { items.push(constant(value)?) }
+            on_column(left.view(), key, "$$in", .Array(items))?
+        }
+        .Between { left, low, high } => {
+            let column = column_of(left.view(), key) ?? fail sql.Error.Usage
+            single(column, .Document([
+                ("$$gte", constant(low.view())?),
+                ("$$lte", constant(high.view())?),
+            ]))
+        }
+        .Text { left, lookup, needle } => {
+            let escaped = escape(needle)
+            let pattern = match lookup {
+                .Contains | .IContains => escaped,
+                .StartsWith => "^$escaped",
+                .EndsWith => "$escaped\\z",
+            }
+            let options = if lookup is .IContains { "i" } else { "" }
+            let column = column_of(left.view(), key) ?? fail sql.Error.Usage
+            single(column, .Document([
+                ("$$regex", .Text(pattern)),
+                ("$$options", .Text(options)),
+            ]))
+        }
+        .Binary { op, left, right } => {
+            comparison(op, left.view(), right.view(), key)?
+        }
+        _ => fail sql.Error.Usage,
+    }
+}
+
+/// Builds `{column: {operator: value}}`.
+priv fn on_column(
+    left: ferro.orm.Expr,
+    key: str,
+    operator: str,
+    value: Bson,
+) -> Bson fails { sql.Error } {
+    let column = column_of(left, key) ?? fail sql.Error.Usage
+    single(column, single(operator, value))
+}
+
+/// Translates a comparison.
+priv fn comparison(
+    op: ferro.orm.Operator,
+    left: ferro.orm.Expr,
+    right: ferro.orm.Expr,
+    key: str,
+) -> Bson fails { sql.Error } {
+    let name = match op {
+        .Eq => "$$eq",
+        .Ne => "$$ne",
+        .Lt => "$$lt",
+        .Le => "$$lte",
+        .Gt => "$$gt",
+        .Ge => "$$gte",
+        _ => fail sql.Error.Usage,
+    }
+    if right is .Value(_) && column_of(left, key) is .Some(_) {
+        let value = constant(right)?
+        // In SQL, `NULL` differs from no value; MongoDB would include it.
+        if op is .Ne && !(value is .Null) {
+            return on_column(left, key, "$$nin", .Array([value, .Null]))?
+        }
+        return on_column(left, key, name, value)?
+    }
+    single("$$expr", single(name, .Array([
+        computed(left, key)?,
+        computed(right, key)?,
+    ])))
+}
+
+/// Returns the value of a constant expression.
+priv fn constant(e: ferro.orm.Expr) -> Bson fails { sql.Error } {
+    match e {
+        .Value(value) => from_sql(value)?,
+        .Invalid(problem) => fail problem,
+        _ => fail sql.Error.Usage,
+    }
+}
+
+/// Translates an expression that the server computes for each document.
+priv fn computed(e: ferro.orm.Expr, key: str) -> Bson fails { sql.Error } {
+    match e {
+        .Column(name) | .Field { name, .. } => {
+            .Text("$$${stored_name(name, key)}")
+        }
+        // Text that starts with a dollar sign would name a field.
+        .Value(_) => single("$$literal", constant(e)?),
+        .Binary { op, left, right } => {
+            let name = match op {
+                .Add => "$$add",
+                .Sub => "$$subtract",
+                .Mul => "$$multiply",
+                .Div => "$$divide",
+                _ => fail sql.Error.Usage,
+            }
+            single(name, .Array([
+                computed(left.view(), key)?,
+                computed(right.view(), key)?,
+            ]))
+        }
+        _ => fail sql.Error.Usage,
+    }
+}
+
+/// Characters with a meaning in regular expressions.
+priv const SPECIAL: str = "\\^$$.|?*+()[]{}"
+
+/// Escapes text for use inside a regular expression.
+priv fn escape(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let character = ""
+        character.push_scalar(c)
+        if SPECIAL.contains(character) { out.push("\\") }
+        out.push(character)
+    }
+    out
+}
+
+/// Translates the changes of an update.
+///
+/// Args:
+///     values: Columns and their new values.
+///     key: Primary-key column of the model.
+///
+/// Returns:
+///     Operators where they suffice, else an aggregation pipeline.
+priv fn update_document(values: [ferro.orm.Assignment], key: str) -> Bson
+    fails { sql.Error } {
+    if values.len() == 0 { fail sql.Error.Usage }
+    let sets: Vec<(str, Bson)> = []
+    let increments: Vec<(str, Bson)> = []
+    let steps: Vec<(str, Bson)> = []
+    let simple = true
+    for assignment in values {
+        let name = stored_name(assignment.column, key)
+        steps.push((name.clone(), computed(assignment.value, key)?))
+        if assignment.value is .Value(_) {
+            sets.push((name, constant(assignment.value)?))
+        } else if step_of(assignment, key) is .Some(amount) {
+            increments.push((name, from_sql(amount)?))
+        } else {
+            simple = false
+        }
+    }
+    if !simple { return .Array([single("$$set", .Document(steps))]) }
+    let out: Vec<(str, Bson)> = []
+    if !sets.is_empty() { out.push(("$$set", .Document(sets))) }
+    if !increments.is_empty() { out.push(("$$inc", .Document(increments))) }
+    .Document(out)
+}
+
+/// Returns the amount when an assignment is `column = column + amount`.
+priv fn step_of(assignment: ferro.orm.Assignment, key: str)
+    -> Option<sql.Val> {
+    let .Binary { op: .Add, left, right } = assignment.value else {
+        return .None
+    }
+    let same = column_of(left.view(), key) == Option<str>.Some(
+        stored_name(assignment.column, key),
+    )
+    match right.view() {
+        .Value(amount) if same => .Some(amount.clone()),
+        _ => .None,
+    }
+}
+
+test "conditions become query documents" {
+    let likes = ferro.orm.col("likes")
+    let mixed = likes.clone().ge(3i64)
+        .and(ferro.orm.col("id").eq(7i64))
+    let both = condition(mixed, "id")?
+    assert both == single("$$and", .Array([
+        single("likes", single("$$gte", .Int(3))),
+        single("_id", single("$$eq", .Int(7))),
+    ]))
+    let other = condition(likes.clone().ne(1i64), "id")?
+    assert other == single("likes", single("$$nin", .Array([
+        .Int(1),
+        .Null,
+    ])))
+    let none: Vec<ferro.orm.Expr> = []
+    assert condition(.Any(none), "id")?
+        == single("$$nor", .Array([.Document([])]))
+}
+
+test "text is matched literally" {
+    assert escape("a.b*(é)") == "a\\.b\\*\\(é\\)"
+    let ends = condition(ferro.orm.col("t").ends_with("$$"), "id")?
+    assert ends == single("t", .Document([
+        ("$$regex", .Text("\\$$\\z")),
+        ("$$options", .Text("")),
+    ]))
+}
+
+test "updates use operators where they can" {
+    let likes = ferro.orm.col("likes")
+    let more = likes.clone().binary(.Add, ferro.orm.val(1i64))
+    let step = ferro.orm.assign_expr("likes", more)
+    assert update_document([step], "id")?
+        == single("$$inc", single("likes", .Int(1)))
+    let twice = likes.binary(.Mul, ferro.orm.val(2i64))
+    let change = ferro.orm.assign_expr("likes", twice)
+    assert update_document([change], "id")? is .Array(_)
+}
+
+test "joins and subqueries are refused" {
+    let nested = ferro.orm.Plan.from_table("t")
+    let e = ferro.orm.col("id").in_query(nested)
+    assert (try condition(e, "id")) is .Err(.Usage)
+}

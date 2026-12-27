@@ -13,6 +13,17 @@ pub service App {
     /// Answers a request for route number `route`.
     fn handle(mut req: http.Request, route: u32) -> http.Response
         fails { ApiError }
+    /// Runs once before the server accepts requests. A failure stops it.
+    fn on_start() fails { ApiError } {}
+    /// Runs once after the last request and job.
+    fn on_stop() {}
+    /// Runs one background job; see [[Jobs]].
+    fn on_job(_job: Job) {}
+    /// Handles what happens on a socket from [[accept_socket]].
+    ///
+    /// The sockets of a worker share one thread, so slow work belongs into
+    /// a background job.
+    fn on_socket(mut _socket: Socket, _event: SocketEvent) {}
 }
 
 /// Paths of the generated documentation.
@@ -42,6 +53,17 @@ priv fn collect() -> Api needs { App } {
 pub fn openapi_json() -> str needs { App }
     fails { ferro.openapi.DocumentError } {
     collect().document.to_json()?
+}
+
+/// Lists the routes of the application, one per line.
+pub fn route_list() -> Vec<str> needs { App } {
+    let api = collect()
+    let lines: Vec<str> = []
+    for operation in api.document.operations {
+        let method = std.text.upper(operation.method)
+        lines.push("$method ${operation.path}  ${operation.id}")
+    }
+    lines
 }
 
 /// Builds the documentation answers once, at startup.

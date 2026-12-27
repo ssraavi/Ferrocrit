@@ -1,0 +1,78 @@
+/// Listeners that hear about the writes of querysets.
+namespace ferro.orm
+
+/// What a write does.
+@derive(Copy, Eq, Show)
+pub enum ChangeKind { Create, Update, Delete }
+
+/// When a listener is called.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Before the statement; a failure prevents it.
+    Before,
+    /// After the statement. Outside a transaction it is already stored, so
+    /// a failure reaches the caller but undoes nothing.
+    After,
+}
+
+/// One write of a queryset.
+@derive(Eq, Show)
+pub struct Change {
+    pub table: str,
+    pub kind: ChangeKind,
+    pub phase: Phase,
+    /// Rows changed; 0 before the statement.
+    pub rows: i64 = 0,
+    /// The stored values: of each created row in turn, or of an update.
+    pub values: Vec<Assignment> = [],
+}
+
+/// Hears about writes.
+///
+/// It hears of what querysets do, not of SQL sent to [[Backend]] directly.
+pub service Listener {
+    fn on_change(change: Change) fails { sql.Error }
+}
+
+/// Tells the provided [[Listener]] about every write.
+///
+///     provide { ferro.sqlite.Memory, Audit, ferro.orm.Observed } { ... }
+pub layer Observed: Backend needs { Backend, Listener } {
+    fn observes() -> bool { true }
+
+    fn notify(change: Change) fails { sql.Error } {
+        Listener.on_change(change)?
+    }
+    ..
+}
+
+/// Runs a write between the two calls of the listeners.
+///
+/// Args:
+///     table: The table written to.
+///     kind: What the write does.
+///     values: The values that it stores.
+///     write: Runs the statement and returns the number of rows changed.
+///
+/// Returns:
+///     The number of rows changed.
+priv fn observed(
+    table: str,
+    kind: ChangeKind,
+    values: [Assignment],
+    write: () -> i64 from { write } fails E,
+) -> i64 needs { Backend } fails { sql.Error, E } {
+    if !Backend.observes() { return write()? }
+    let change = Change {
+        table: table.clone(),
+        kind,
+        phase: .Before,
+        values: values.to_vec(),
+    }
+    Backend.notify(change)?
+    let rows = write()?
+    change.phase = .After
+    change.rows = rows
+    Backend.notify(change)?
+    rows
+}

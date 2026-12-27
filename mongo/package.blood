@@ -1,0 +1,11 @@
+/// `ferro.mongo`: runs querysets of one model on MongoDB.
+Package {
+    name: "ferro.mongo"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "ferro.orm", caps: [.Clock] }
+        Dep { name: "ferro.wire", caps: [.Clock, .Net] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    caps: [.Clock, .Net, .Random]
+}

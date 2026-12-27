@@ -1,0 +1,24 @@
+/// Chat that uses most of the server features.
+Package {
+    name: "examples.chat"
+    version: "0.1.0"
+    entry: "examples.chat.main"
+    deps: [
+        Dep {
+            name: "ferro.core"
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "ferro.openapi", caps: [] }
+        Dep { name: "ferro.orm", caps: [.Clock] }
+        Dep { name: "ferro.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "ferro.validation", caps: [] }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

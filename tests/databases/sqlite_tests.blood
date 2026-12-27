@@ -1,0 +1,201 @@
+/// Runs the checks on SQLite, and tests what only it does.
+namespace tests.databases
+
+/// Moves one like at a time from post 4 to post 1, `times` times.
+priv fn move_likes(times: u64) needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    for _ in 0..times {
+        ferro.orm.atomic { tx =>
+            provide { ferro.orm.InTx(tx) } {
+                add_likes(4, -1)?
+                add_likes(1, 1)?
+            }
+        }?
+    }
+}
+
+/// Refuses authors named "nobody" and counts the calls it gets.
+layer Guard(calls: std.sync.Shared<std.sync.Atomic<u64>>): ferro.orm.Listener {
+    fn on_change(change: ferro.orm.Change) fails { sql.Error } {
+        calls.with { count => let _ = count.fetch_add(1, .Relaxed) }
+        let bad = ferro.orm.assign("name", "nobody")
+        if change.phase is .Before && change.values.contains(bad) {
+            fail sql.Error.Constraint
+        }
+    }
+}
+
+test "queries follow foreign keys" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } { check_relations()? }
+}
+
+test "updates and deletes through a join affect only the main table" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+        seed_blog()?
+        let of_ann = ferro.orm.join<Post, Author>(
+            ferro.orm.objects<Post>(),
+            "author_id",
+        ).filter(ferro.orm.field<Author>("name").eq("Ann"))
+        assert of_ann.update([ferro.orm.assign("likes", 7i64)])? == 3
+        assert of_ann.delete()? == 3
+        assert ferro.orm.objects<Post>().count()? == 2
+        assert ferro.orm.objects<Author>().count()? == 3
+    }
+}
+
+test "deleting a row deletes the ones that refer to it" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+        seed_blog()?
+        let ann = ferro.orm.objects<Author>()
+            .filter(ferro.orm.col("name").eq("Ann"))
+        assert ann.delete()? == 1
+        assert ferro.orm.objects<Post>().count()? == 2
+    }
+}
+
+test "reports aggregate, group and rank" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } { check_reports()? }
+}
+
+test "many rows are written and read in batches" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } { check_bulk()? }
+}
+
+test "a cursor continues from a token" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+        seed_blog()?
+        let posts = ferro.orm.objects<Post>()
+        let first = posts.clone().cursor(2)
+        assert first.token() is .None
+        let page = first.next()?
+        assert page[1].id == 2
+        let token = first.token() ?? ""
+        let resumed = posts.clone().cursor(2).resume(token)
+            ?? posts.clone().cursor(1)
+        assert resumed.next()?[0].id == 3
+        assert posts.clone().cursor(2).resume("x1") is .None
+        assert posts.clone().cursor(2).resume("i1; DROP") is .None
+        assert posts.clone().cursor(2).resume("") is .None
+    }
+}
+
+test "an upsert inserts or overwrites" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } { check_upsert()? }
+}
+
+test "transactions commit, roll back and nest" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+        check_transactions()?
+    }
+}
+
+test "a transaction on a file is invisible until it commits" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("ferrocrit")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        provide { ferro.sqlite.Open(folder.join("t.db")?, busy_ms: 50) } {
+            seed_blog()?
+            let tx = ferro.orm.begin_or_fail()?
+            provide { ferro.orm.InTx(tx) } {
+                add_author("hidden", false)?
+                assert author("hidden")?.id == 4
+            }
+            let early = try author("hidden")
+            assert early is .Err(.DoesNotExist)
+            // Another writer gives up instead of waiting for ever.
+            let blocked = try ferro.orm.objects<Author>()
+                .create(Author { name: "blocked" })
+            assert blocked is .Err(.Database(.Busy))
+            ferro.orm.commit_or_fail(tx)?
+            assert author("hidden")?.id == 4
+            let late = try ferro.orm.commit_or_fail(tx)
+            assert late is .Err(.Database(.Transaction))
+            let next = ferro.orm.objects<Author>()
+                .create(Author { name: "blocked" })?
+            assert next.id == 5
+        }
+    }
+}
+
+test "concurrent transactions do not lose updates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("ferrocrit")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        provide { ferro.sqlite.Open(folder.join("c.db")?, .{}) } {
+            seed_blog()?
+            scope {
+                let task = fork { move_likes(50)? }
+                let here = try move_likes(50)
+                let there = std.tasks.Task.join(move task)
+                assert here is .Ok(_)
+                assert there is .Ok(_)
+            }
+            let posts = ferro.orm.objects<Post>().all()?
+            assert posts[0].likes == 101
+            assert posts[3].likes == -90
+        }
+    }
+}
+
+test "listeners hear about writes and can refuse them" {
+    let calls = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move calls)
+    provide {
+        std.sys.Clock.Live,
+        ferro.sqlite.Memory,
+        Guard(calls),
+        ferro.orm.Observed,
+    } {
+        seed_blog()?
+        let before = calls.with({ count => count.load(.Relaxed) })
+        add_author("Dan", false)?
+        assert calls.with({ count => count.load(.Relaxed) }) == before + 2
+        let refused = try ferro.orm.objects<Author>()
+            .create(Author { name: "nobody" })
+        assert refused is .Err(.Database(.Constraint))
+        assert ferro.orm.objects<Author>().count()? == 4
+    }
+}
+
+test "migrations run once, in order, and can be undone" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+        assert ferro.orm.migrate(history())? == [1i64, 2i64]
+        assert ferro.orm.migrate(history())?.is_empty()
+        assert ferro.orm.revert(history(), 1)? == [2i64]
+        assert ferro.orm.applied_migrations()?.len() == 1
+        assert ferro.orm.migrate(history())? == [2i64]
+        let edited = history()
+        edited[0].up.push("SELECT 1")
+        let changed = try ferro.orm.migrate(edited)
+        assert changed is .Err(.Changed { version: 1 })
+        let short = try ferro.orm.migrate(history().slice(0, 1))
+        assert short is .Err(.Unknown { version: 2 })
+    }
+}
+
+test "a failed migration leaves nothing behind" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+        let steps = history()
+        steps[1].up.push("INSERT INTO things VALUES (1)")
+        assert (try ferro.orm.migrate(steps)) is .Err(.Failed(_))
+        assert ferro.orm.applied_migrations()?.len() == 1
+        assert ferro.orm.migrate(history())? == [2i64]
+    }
+}
+
+test "missing tables and columns are found" {
+    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+        let tables: Vec<ferro.orm.TableDef> = [ferro.orm.table_def<Author>(),
+            ferro.orm.table_def<Post>()]
+        ferro.orm.Backend.script(
+            "CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, old TEXT); INSERT INTO authors (old) VALUES ('x')",
+        )?
+        let changes = ferro.orm.missing_changes(tables)?
+        for change in changes {
+            let _ = ferro.orm.Backend.execute(change, [])?
+        }
+        assert ferro.orm.missing_changes(tables)?.is_empty()
+        assert ferro.orm.objects<Author>().all()?[0].name == ""
+        assert ferro.orm.objects<Post>().count()? == 0
+    }
+}

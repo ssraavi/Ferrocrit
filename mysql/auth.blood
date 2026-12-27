@@ -1,0 +1,186 @@
+/// The two password schemes of MySQL.
+namespace ferro.mysql
+
+/// Combines two byte strings; the second one repeats.
+priv fn xor(data: [u8], key: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() { out.push(data[i] ^ key[i % key.len()]) }
+    out
+}
+
+/// Hashes two byte strings after each other with SHA-1.
+priv fn sha1_of(first: [u8], second: [u8]) -> [u8; 20] {
+    let hash = std.crypto.Sha1.new()
+    hash.update(first)
+    hash.update(second)
+    hash.finish()
+}
+
+/// Hashes two byte strings after each other with SHA-256.
+priv fn sha256_of(first: [u8], second: [u8]) -> [u8; 32] {
+    let hash = std.crypto.Sha256.new()
+    hash.update(first)
+    hash.update(second)
+    hash.finish()
+}
+
+/// Answers a challenge without revealing the password.
+///
+/// Args:
+///     plugin: Scheme named by the server.
+///     password: The password; an empty one needs no answer.
+///     nonce: The 20 bytes sent by the server.
+///
+/// Returns:
+///     The answer; fails for a scheme that is not supported.
+priv fn answer_challenge(plugin: str, password: str, nonce: [u8])
+    -> Vec<u8> fails { sql.Error } {
+    if password.is_empty() { return [] }
+    match plugin {
+        "mysql_native_password" => {
+            let once = sha1_of(password, [])
+            let twice = sha1_of(once, [])
+            xor(once, sha1_of(nonce, twice))
+        }
+        "caching_sha2_password" => {
+            let once = sha256_of(password, [])
+            let twice = sha256_of(once, [])
+            xor(once, sha256_of(twice, nonce))
+        }
+        _ => fail sql.Error.Connection,
+    }
+}
+
+/// Encrypts the password for a server that has not seen it since it
+/// started.
+///
+/// Args:
+///     password: The password.
+///     nonce: The 20 bytes sent by the server.
+///     pem: The server's public key.
+///     seed: Random bytes.
+///
+/// Returns:
+///     The encrypted password; fails when the key cannot be read.
+priv fn encrypt_password(
+    password: str,
+    nonce: [u8],
+    pem: str,
+    seed: [u8; 20],
+) -> Vec<u8> fails { sql.Error } {
+    let plain: Vec<u8> = std.bytes.of_str(password)
+    plain.push(0)
+    let hidden = xor(plain.view_of(), nonce)
+    let (modulus, exponent) = read_key(pem)?
+    let block = pad(hidden.view_of(), modulus.len(), seed)?
+    let out = std.bytes.Bytes.new()
+    tls.rsa_modpow(
+        block.view_of(),
+        exponent.view_of(),
+        modulus.view_of(),
+        mut out,
+    )
+    out.into_vec()
+}
+
+/// Reads the modulus and exponent of an RSA key in PEM form.
+priv fn read_key(pem: str) -> (Vec<u8>, Vec<u8>) fails { sql.Error } {
+    let body = ""
+    for line in pem.lines() {
+        if !line.starts_with("-") { body.push(line.trim()) }
+    }
+    let der = std.enc.base64_decode_vec(body, .Standard) catch {
+        std.Malformed { .. } => fail sql.Error.Connection,
+    }
+    let at: u64 = 0
+    // SEQUENCE { SEQUENCE { algorithm }, BIT STRING { SEQUENCE { n, e } } }
+    let _ = open_value(der.view_of(), mut at, 0x30)?
+    let algorithm = open_value(der.view_of(), mut at, 0x30)?
+    at += algorithm
+    let _ = open_value(der.view_of(), mut at, 0x03)?
+    at += 1
+    let _ = open_value(der.view_of(), mut at, 0x30)?
+    let modulus = read_integer(der.view_of(), mut at)?
+    let exponent = read_integer(der.view_of(), mut at)?
+    if !tls.rsa_key_ok(modulus.view_of(), exponent.view_of()) {
+        fail sql.Error.Connection
+    }
+    (modulus, exponent)
+}
+
+/// Reads the tag and length of a DER value and moves to its content.
+///
+/// Returns:
+///     The length of the content, which lies within the data.
+priv fn open_value(der: [u8], mut at: u64, tag: u8) -> u64
+    fails { sql.Error } {
+    if at + 2 > der.len() || der[at] != tag { fail sql.Error.Connection }
+    let first = der[at + 1].to_u64()
+    at += 2
+    let length = first
+    if first >= 0x80 {
+        let size = first - 0x80
+        if size == 0 || size > 4 || size > der.len() - at {
+            fail sql.Error.Connection
+        }
+        length = 0
+        for i in 0..size { length = (length << 8) | der[at + i].to_u64() }
+        at += size
+    }
+    if length > der.len() - at { fail sql.Error.Connection }
+    length
+}
+
+/// Reads a positive DER integer without leading zeros.
+priv fn read_integer(der: [u8], mut at: u64) -> Vec<u8>
+    fails { sql.Error } {
+    let length = open_value(der, mut at, 0x02)?
+    let start = at
+    at += length
+    while start < at && der[start] == 0 { start += 1 }
+    let out: Vec<u8> = []
+    out.push_bytes(der[start..at])
+    out
+}
+
+/// Pads a message for RSA with OAEP, SHA-1 and an empty label.
+priv fn pad(message: [u8], size: u64, seed: [u8; 20]) -> Vec<u8>
+    fails { sql.Error } {
+    if message.len() + 42 > size { fail sql.Error.Usage }
+    let data: Vec<u8> = []
+    data.push_bytes(sha1_of([], []))
+    while data.len() < size - 22 - message.len() { data.push(0) }
+    data.push(1)
+    data.push_bytes(message)
+    let masked = xor(data.view_of(), mask(seed, data.len()).view_of())
+    let hidden = xor(seed, mask(masked.view_of(), 20).view_of())
+    let out: Vec<u8> = [0]
+    out.push_bytes(hidden.view_of())
+    out.push_bytes(masked.view_of())
+    out
+}
+
+/// Stretches a seed to `size` bytes (MGF1 with SHA-1).
+priv fn mask(seed: [u8], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let round: u32 = 0
+    while out.len() < size {
+        let counter = std.bytes.Bytes.new()
+        counter.push_u32_be(round)
+        out.push_bytes(sha1_of(seed, counter.view_of()))
+        round += 1
+    }
+    out.truncate(size)
+    out
+}
+
+test "passwords are answered as the server expects" {
+    let nonce = b"01234567890123456789"
+    assert answer_challenge("mysql_native_password", "", nonce)?.is_empty()
+    let old = answer_challenge("mysql_native_password", "secret", nonce)?
+    assert old.len() == 20
+    let new = answer_challenge("caching_sha2_password", "secret", nonce)?
+    assert new.len() == 32
+    let other = try answer_challenge("sha256_password", "secret", nonce)
+    assert other is .Err(.Connection)
+}

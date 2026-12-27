@@ -1,0 +1,230 @@
+/// Queries that follow foreign keys.
+namespace ferro.orm
+
+/// Joins the table of `R` through a foreign key of `M`.
+///
+/// Rows without a match are left out. The query still returns `M`. Name
+/// columns of the other table with [[field]]:
+///
+///     ferro.orm.join<Post, Author>(posts, "author_id")
+///         .filter(ferro.orm.field<Author>("name").eq("Ann"))
+///
+/// Args:
+///     set: The query to extend.
+///     foreign_key: The column of `M` that holds the key of `R`.
+///
+/// Returns:
+///     The joined query.
+pub fn join<M: Model, R: Model>(move set: QuerySet<M>, foreign_key: str)
+    -> QuerySet<M> {
+    joined_plan<M, R>(move set, .Inner, field<M>(foreign_key), Model.key<R>())
+}
+
+/// Joins the table of `R`, whose foreign key refers to `M`.
+///
+/// A row of `M` comes back once for each row of `R`; add `distinct()` to
+/// get it once.
+///
+/// Args:
+///     set: The query to extend.
+///     foreign_key: The column of `R` that holds the key of `M`.
+///
+/// Returns:
+///     The joined query.
+pub fn join_children<M: Model, R: Model>(
+    move set: QuerySet<M>,
+    foreign_key: str,
+) -> QuerySet<M> {
+    joined_plan<M, R>(move set, .Inner, field<M>(Model.key<M>()), foreign_key)
+}
+
+/// Like [[join_children]], but keeps rows of `M` that have no `R`.
+pub fn left_join_children<M: Model, R: Model>(
+    move set: QuerySet<M>,
+    foreign_key: str,
+) -> QuerySet<M> {
+    joined_plan<M, R>(move set, .Left, field<M>(Model.key<M>()), foreign_key)
+}
+
+/// Adds `JOIN R ON left = R.column`.
+priv fn joined_plan<M: Model, R: Model>(
+    move set: QuerySet<M>,
+    kind: JoinKind,
+    move left: Expr,
+    column: str,
+) -> QuerySet<M> {
+    set.plan.joins.push(Join {
+        kind,
+        table: Model.table<R>(),
+        on: Expr.binary(move left, .Eq, field<R>(column)),
+    })
+    set
+}
+
+/// Adds the columns of `R` to a query on `M`.
+priv fn select_related<M: Model, R: Model>(
+    move set: QuerySet<M>,
+    kind: JoinKind,
+    foreign_key: str,
+) -> Plan {
+    let joined = joined_plan<M, R>(
+        move set,
+        kind,
+        field<M>(foreign_key),
+        Model.key<R>(),
+    )
+    for column in Model.columns<R>() {
+        joined.plan.terms.push(field<R>(column.name).named(""))
+    }
+    joined.plan
+}
+
+/// Fetches rows together with the row that a foreign key refers to.
+///
+/// It takes one query, however many rows there are.
+///
+/// Args:
+///     set: The rows of `M`.
+///     foreign_key: The column of `M` that holds the key of `R`.
+///
+/// Returns:
+///     Each row with its related one. Rows without one are left out.
+pub fn with_related<M: Model, R: Model>(
+    move set: QuerySet<M>,
+    foreign_key: str,
+) -> Vec<(M, R)> from {} needs { Backend } fails { Error } {
+    let plan = select_related<M, R>(move set, .Inner, foreign_key)
+    try {
+        let cells = fetch_plan(plan)?
+        let rows: Vec<(M, R)> = Vec.with_capacity(cells.row_count())
+        while cells.has_next() {
+            let row = Model.decode<M>(mut cells)?
+            rows.push((move row, Model.decode<R>(mut cells)?))
+        }
+        rows
+    } catch {
+        problem => fail Error.Database(problem),
+    }
+}
+
+/// Like [[with_related]], but keeps rows without a related one.
+pub fn with_optional<M: Model, R: Model>(
+    move set: QuerySet<M>,
+    foreign_key: str,
+) -> Vec<(M, Option<R>)> from {} needs { Backend } fails { Error } {
+    let plan = select_related<M, R>(move set, .Left, foreign_key)
+    let width = Model.columns<R>().len()
+    let key = key_position<R>()
+    try {
+        let cells = fetch_plan(plan)?
+        let rows: Vec<(M, Option<R>)> = Vec.with_capacity(cells.row_count())
+        while cells.has_next() {
+            let row = Model.decode<M>(mut cells)?
+            // The key is never `NULL` in a row that exists.
+            if cells.is_null(key) {
+                cells.skip(width)
+                rows.push((move row, .None))
+            } else {
+                rows.push((move row, .Some(Model.decode<R>(mut cells)?)))
+            }
+        }
+        rows
+    } catch {
+        problem => fail Error.Database(problem),
+    }
+}
+
+/// Returns the position of the primary key among the columns.
+priv fn key_position<M: Model>() -> u64 from {} {
+    let key = Model.key<M>()
+    let columns = Model.columns<M>()
+    for i in 0..columns.len() { if columns[i].name == key { return i } }
+    0
+}
+
+/// Fetches the rows that refer to each of `parents`.
+///
+/// It takes one query for every few thousand parents.
+///
+/// Args:
+///     parents: Rows of `P`.
+///     set: Selects and orders the rows of `C`; without a limit.
+///     foreign_key: The column of `C` that holds the key of `P`.
+///
+/// Returns:
+///     One list for each parent, in the same order.
+pub fn children_of<P: Model, C: Model>(
+    parents: Vec<P>,
+    set: QuerySet<C>,
+    foreign_key: str,
+) -> Vec<Vec<C>> from {} needs { Backend } fails { Error } {
+    let groups: Vec<Vec<C>> = Vec.with_capacity(parents.len())
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let keys: Vec<Expr> = Vec.with_capacity(parents.len())
+    for i in 0..parents.len() {
+        let key = Model.key_of<P>(parents[i])
+        groups.push([])
+        places.insert(std.text.show(key), i)
+        keys.push(key)
+    }
+    let from: u64 = 0
+    while from < keys.len() {
+        let end = std.num.min(from + KEYS_PER_QUERY, keys.len())
+        let wanted = Expr.In {
+            left: Box.new(field<C>(foreign_key)),
+            values: keys.slice(from, end),
+        }
+        for child in move set.clone().filter(wanted).all()? {
+            let key = value_of<C>(child, foreign_key)
+            if places.get_view(std.text.show(key)) is .Some(place) {
+                groups[place].push(move child)
+            }
+        }
+        from = end
+    }
+    groups
+}
+
+/// Most keys sent with one query.
+priv const KEYS_PER_QUERY: u64 = 5000
+
+/// Returns the value of a column in a row, as a bound value.
+priv fn value_of<M: Model>(row: M, column: str) -> Expr {
+    if Model.key<M>() == column { return Model.key_of<M>(row) }
+    for stored in Model.values<M>(row) {
+        if stored.column == column { return stored.value.clone() }
+    }
+    .Value(.Null)
+}
+
+/// Turns a query into the values of one column, for [[Expr.in_query]].
+///
+/// Args:
+///     set: The rows.
+///     column: The column to select.
+///
+/// Returns:
+///     The nested query.
+pub fn QuerySet.only<M>(move set: QuerySet<M>, column: str) -> Plan {
+    set.plan.columns = [column.clone()]
+    if set.plan.is_flat() { set.plan.ordering = [] }
+    set.plan
+}
+
+/// The value is one of those that a query returns.
+pub fn Expr.in_query(move left: Expr, move query: Plan) -> Expr {
+    .InQuery { left: Box.new(move left), query: Box.new(move query) }
+}
+
+/// Any row matches the query.
+///
+/// The query can refer to the outer one with [[field]].
+pub fn exists<M>(move set: QuerySet<M>) -> Expr {
+    set.plan.ordering = []
+    set.plan.columns = []
+    set.plan.terms = [Expr.Count(1).named("")]
+    .Exists(Box.new(set.plan))
+}
+
+/// Uses the single value that a query returns.
+pub fn subquery(move query: Plan) -> Expr { .Query(Box.new(move query)) }

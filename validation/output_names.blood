@@ -1,0 +1,116 @@
+/// Merges the input and output schemas of models that look the same.
+///
+/// While an API is described, every model in a response is registered as
+/// `NameOutput`. Most of them equal their input, so [[SchemaRegistry.settle]]
+/// folds those back into `Name`.
+namespace ferro.validation
+
+/// Replaces one `$ref` target by another in JSON text.
+priv fn retarget(text: str, from: str, to: str) -> str {
+    text.replace(
+        "\"$REF_PREFIX$from\"",
+        "\"$REF_PREFIX$to\"",
+    )
+}
+
+/// Returns the model name of an output component, if `index` is one.
+priv fn output_base(registry: SchemaRegistry, index: u64) -> Option<str> {
+    if !registry.origins[index].ends_with(" true") { return .None }
+    let name = registry.names[index].clone()
+    .Some(name[0..name.len() - OUTPUT_SUFFIX.len()].clone())
+}
+
+/// Returns the position of the input component of a model.
+priv fn input_of(registry: SchemaRegistry, name: str, output: u64)
+    -> Option<u64> {
+    for i in 0..registry.names.len() {
+        if registry.names[i] == name && i != output { return .Some(i) }
+    }
+    .None
+}
+
+/// Folds output components that equal their input, and renames the ones
+/// that have no input.
+///
+/// Args:
+///     registry: The registry; described completely.
+///
+/// Returns:
+///     The renamed components as `(old, new)`. Apply them with [[rename]] to
+///     every schema that was handed out before.
+pub fn SchemaRegistry.settle(mut registry: SchemaRegistry)
+    -> Vec<(str, str)> {
+    let folded: Vec<bool> = []
+    for i in 0..registry.names.len() {
+        folded.push(output_base(registry, i) is .Some(_))
+    }
+    // Assume that every pair is equal, then drop pairs until none differ.
+    loop {
+        let renames = renames_of(registry, folded)
+        let changed = false
+        for i in 0..folded.len() {
+            if !folded[i] { continue }
+            let base = output_base(registry, i) ?? continue
+            let .Some(input) = input_of(registry, base, i) else { continue }
+            let text = rename(registry.definitions[i], renames)
+            if text != rename(registry.definitions[input], renames) {
+                folded[i] = false
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    let renames = renames_of(registry, folded)
+    apply(mut registry, renames, folded)
+    renames
+}
+
+/// Lists the components to rename.
+priv fn renames_of(registry: SchemaRegistry, folded: Vec<bool>)
+    -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..folded.len() {
+        if !folded[i] { continue }
+        if output_base(registry, i) is .Some(base) {
+            out.push((registry.names[i].clone(), base))
+        }
+    }
+    out
+}
+
+/// Renames references in JSON text.
+///
+/// Args:
+///     text: Text that holds `$ref`s.
+///     renames: Pairs from [[SchemaRegistry.settle]].
+///
+/// Returns:
+///     The text with the new names.
+pub fn rename(text: str, renames: Vec<(str, str)>) -> str {
+    if !text.contains(REF_PREFIX) { return text.clone() }
+    let out = text.clone()
+    for (old, new) in renames { out = retarget(out, old, new) }
+    out
+}
+
+/// Rebuilds the registry without the folded components.
+priv fn apply(
+    mut registry: SchemaRegistry,
+    renames: Vec<(str, str)>,
+    folded: Vec<bool>,
+) {
+    let settled = SchemaRegistry.new()
+    for i in 0..folded.len() {
+        let name = registry.names[i].clone()
+        if folded[i] {
+            let base = output_base(registry, i) ?? continue
+            if input_of(registry, base, i) is .Some(_) { continue }
+            name = base
+        }
+        settled.names.push(name)
+        settled.origins.push(registry.origins[i].clone())
+        settled.definitions.push(rename(registry.definitions[i], renames))
+    }
+    settled.conflicts = registry.conflicts.clone()
+    registry = settled
+}

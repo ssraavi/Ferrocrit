@@ -1,0 +1,614 @@
+/// One connection to a MySQL server and its prepared statements.
+namespace ferro.mysql
+
+/// Where the server is and who logs in.
+pub struct Config {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 3306,
+    pub user: str,
+    pub password: str = "",
+    pub database: str,
+    /// Longest wait for a connection and for each answer.
+    pub timeout_ms: u64 = 30_000,
+    /// Most connections open at once.
+    pub max_connections: u64 = 16,
+    /// Asks the server for its public key to send the password.
+    ///
+    /// `caching_sha2_password` needs that once after the server starts.
+    /// Whoever controls the network could send another key and read the
+    /// password, so turn it on only where you trust the network.
+    pub allow_key_retrieval: bool = false,
+}
+
+/// Prepared statements kept per connection.
+priv const MAX_STATEMENTS: u64 = 64
+
+/// Largest payload of one packet; a message of this size continues.
+priv const MAX_PACKET: u64 = 0xFF_FFFF
+
+/// Capabilities: long passwords, matched instead of changed rows, a
+/// database at login, protocol 4.1, transactions, secure login, plugins.
+priv const CAPABILITIES: u32 = 0x0008_A20B
+
+/// `utf8mb4_general_ci`
+priv const CHARSET: u8 = 45
+
+/// The collation number that marks bytes instead of text.
+priv const BINARY: u64 = 63
+
+/// A statement prepared on the server.
+@derive(Copy)
+priv struct Prepared {
+    priv id: u32,
+    priv params: u64,
+}
+
+/// An open, logged-in connection.
+priv linear struct Connection {
+    priv stream: ferro.wire.Stream,
+    /// Number of the next packet of the current exchange.
+    priv sequence: u8,
+    priv texts: Vec<str>,
+    priv prepared: Vec<Prepared>,
+    /// The statement to replace next once all places are taken.
+    priv oldest: u64,
+    /// Whether an exchange was cut short, so that it cannot be used again.
+    priv broken: bool,
+}
+
+/// What a statement did.
+priv struct Outcome {
+    priv cells: ferro.orm.Cells,
+    priv changes: i64,
+    priv generated: i64,
+}
+
+/// A column of a result.
+@derive(Copy)
+priv struct Column {
+    priv kind: u8,
+    priv unsigned: bool,
+    priv binary: bool,
+}
+
+/// Maps a transport error.
+priv fn wire_error(problem: ferro.wire.Error) -> sql.Error {
+    match problem {
+        .Closed => .Connection,
+        .Timeout => .Timeout,
+        .Malformed => .Decode,
+    }
+}
+
+/// Maps a server error number.
+priv fn server_error(code: u64) -> sql.Error {
+    match code {
+        1062 | 1169 | 1586 => .UniqueViolation,
+        1216 | 1217 | 1451 | 1452 => .ForeignKeyViolation,
+        1048 | 1364 | 3819 | 4025 => .Constraint,
+        1205 | 1213 | 3572 => .Busy,
+        1054 | 1064 | 1146 => .Syntax { at: 0 },
+        1040 | 1044 | 1045 | 1049 | 1053 => .Connection,
+        3024 => .Timeout,
+        _ => .Internal,
+    }
+}
+
+/// Sends one message, split into packets.
+priv fn Connection.send(mut connection: Connection, message: [u8])
+    needs { std.sys.Net } fails { sql.Error } {
+    let from: u64 = 0
+    loop {
+        let size = std.num.min(message.len() - from, MAX_PACKET)
+        let packet = std.bytes.Bytes.with_capacity(size + 4)
+        packet.push_u24_le(size.to_u32())
+        packet.push_byte(connection.sequence)
+        packet.push_bytes(message[from..from + size])
+        connection.sequence = connection.sequence.wrapping_add(1)
+        connection.stream.write(packet.view_of()) catch {
+            problem => {
+                connection.broken = true
+                fail wire_error(problem)
+            }
+        }
+        from += size
+        if size < MAX_PACKET { break }
+    }
+}
+
+/// Receives one message, joined from its packets.
+priv fn Connection.receive(mut connection: Connection) -> ferro.wire.Reader
+    needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    try {
+        let message: Vec<u8> = []
+        loop {
+            let head = connection.stream.read(4)?
+            let size = head[0].to_u64()
+                | (head[1].to_u64() << 8)
+                | (head[2].to_u64() << 16)
+            connection.sequence = head[3].wrapping_add(1)
+            message.append_move(connection.stream.read(size)?)
+            if size < MAX_PACKET { break }
+        }
+        ferro.wire.Reader.new(move message)
+    } catch {
+        problem => {
+            connection.broken = true
+            fail wire_error(problem)
+        }
+    }
+}
+
+/// Fails with the error that a message reports, if it reports one.
+priv fn check_error(mut message: ferro.wire.Reader) fails { sql.Error } {
+    if decode(try message.peek())? != 0xFF { return }
+    decode(try message.skip(1))?
+    fail server_error(decode(try message.unsigned(2))?)
+}
+
+/// Turns a reading problem into a database error.
+priv fn decode<T>(move result: Result<T, ferro.wire.Error>) -> T
+    fails { sql.Error } {
+    match move result {
+        .Ok(value) => value,
+        .Err(problem) => fail wire_error(problem),
+    }
+}
+
+/// Reads a length-encoded integer.
+priv fn read_length(mut message: ferro.wire.Reader) -> u64
+    fails { sql.Error } {
+    let first = decode(try message.unsigned(1))?
+    match first {
+        0xFC => decode(try message.unsigned(2))?,
+        0xFD => decode(try message.unsigned(3))?,
+        0xFE => decode(try message.unsigned(8))?,
+        _ => first,
+    }
+}
+
+/// Appends a length-encoded integer.
+priv fn push_length(mut out: std.bytes.Bytes, value: u64) {
+    if value < 0xFB {
+        out.push_byte(value.to_u8())
+    } else if value < 0x1_0000 {
+        out.push_byte(0xFC)
+        out.push_u16_le(value.to_u16())
+    } else if value < 0x100_0000 {
+        out.push_byte(0xFD)
+        out.push_u24_le(value.to_u32())
+    } else {
+        out.push_byte(0xFE)
+        out.push_u64_le(value)
+    }
+}
+
+/// Opens a connection and logs in.
+priv fn open_connection(config: Config) -> Connection
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let stream = ferro.wire.connect(
+        config.host,
+        config.port,
+        config.timeout_ms,
+    ) catch { problem => fail wire_error(problem) }
+    let connection = Connection {
+        stream: move stream,
+        sequence: 0,
+        texts: [],
+        prepared: [],
+        oldest: 0,
+        broken: false,
+    }
+    let ready = try log_in(mut connection, config)
+    if ready is .Err(problem) {
+        close_connection(move connection)
+        fail problem
+    }
+    connection
+}
+
+/// Closes a connection.
+priv fn close_connection(move connection: Connection)
+    needs { std.sys.Net, std.sys.Poll } {
+    if !connection.broken {
+        connection.sequence = 0
+        let _ = (try connection.send([0x01])).ok()
+    }
+    let Connection { stream, .. } = move connection
+    stream.close()
+}
+
+/// Reads the greeting and proves the password.
+priv fn log_in(mut connection: Connection, config: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let hello = connection.receive()?
+    check_error(mut hello)?
+    if decode(try hello.unsigned(1))? != 10 { fail sql.Error.Connection }
+    let _version = decode(try hello.until_zero())?
+    decode(try hello.skip(4))?
+    let nonce = decode(try hello.bytes(8))?
+    // Filler, capabilities, character set, status, capabilities, length and
+    // ten reserved bytes.
+    decode(try hello.skip(1 + 2 + 1 + 2 + 2 + 1 + 10))?
+    nonce.append_move(decode(try hello.bytes(12))?)
+    decode(try hello.skip(1))?
+    let plugin = name_of(decode(try hello.until_zero())?)
+    // A server may start with a scheme that this user does not have. Any
+    // known one will do, since it asks again then.
+    if plugin != "mysql_native_password" { plugin = "caching_sha2_password" }
+    let proof = answer_challenge(plugin, config.password, nonce.view_of())?
+    let reply = std.bytes.Bytes.new()
+    reply.push_u32_le(CAPABILITIES)
+    reply.push_u32_le(MAX_PACKET.to_u32())
+    reply.push_byte(CHARSET)
+    for _ in 0..23 { reply.push_byte(0) }
+    push_name(mut reply, config.user)?
+    reply.push_byte(proof.len().to_u8())
+    reply.push_bytes(proof.view_of())
+    push_name(mut reply, config.database)?
+    push_name(mut reply, plugin)?
+    connection.send(reply.view_of())?
+    finish_login(mut connection, config, nonce)?
+}
+
+/// Appends text and a zero byte.
+priv fn push_name(mut out: std.bytes.Bytes, name: str) fails { sql.Error } {
+    if name.contains("\0") { fail sql.Error.Usage }
+    out.push_str(name)
+    out.push_byte(0)
+}
+
+/// Reads bytes as text; empty when they are not.
+priv fn name_of(bytes: Vec<u8>) -> str {
+    std.bytes.to_str(bytes.view_of()) ?? ""
+}
+
+/// Answers further questions until the server accepts the login.
+priv fn finish_login(
+    mut connection: Connection,
+    config: Config,
+    move nonce: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { sql.Error } {
+    loop {
+        let message = connection.receive()?
+        check_error(mut message)?
+        match decode(try message.unsigned(1))? {
+            0x00 => return,
+            0xFE => {
+                let plugin = name_of(decode(try message.until_zero())?)
+                nonce = decode(try message.bytes(20))?
+                let proof = answer_challenge(
+                    plugin,
+                    config.password,
+                    nonce.view_of(),
+                )?
+                connection.send(proof.view_of())?
+            }
+            0x01 => match decode(try message.unsigned(1))? {
+                // The server knows the password; its acceptance follows.
+                3 => {}
+                4 => send_password(mut connection, config, nonce)?,
+                _ => fail sql.Error.Connection,
+            },
+            _ => fail sql.Error.Connection,
+        }
+    }
+}
+
+/// Sends the password, encrypted with the server's public key.
+priv fn send_password(
+    mut connection: Connection,
+    config: Config,
+    nonce: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { sql.Error } {
+    if !config.allow_key_retrieval { fail sql.Error.Connection }
+    connection.send([0x02])?
+    let answer = connection.receive()?
+    check_error(mut answer)?
+    decode(try answer.skip(1))?
+    let pem = decode(try answer.text(answer.left()))?
+    let random = std.sys.Random.bytes(20) catch {
+        _ => fail sql.Error.Internal,
+    }
+    let seed: [u8; 20] = [0; 20]
+    for i in 0..20 { seed[i] = random[i] }
+    let secret = encrypt_password(
+        config.password,
+        nonce.view_of(),
+        pem,
+        seed,
+    )?
+    connection.send(secret.view_of())?
+}
+
+/// Sends a command that starts a new exchange.
+priv fn Connection.command(mut connection: Connection, code: u8, body: [u8])
+    needs { std.sys.Net } fails { sql.Error } {
+    connection.sequence = 0
+    let message = std.bytes.Bytes.with_capacity(body.len() + 1)
+    message.push_byte(code)
+    message.push_bytes(body)
+    connection.send(message.view_of())?
+}
+
+/// Runs a statement.
+///
+/// Args:
+///     connection: Where to run it.
+///     text: The SQL, which also identifies the prepared statement.
+///     params: Values for its placeholders.
+///
+/// Returns:
+///     Its rows, or how many rows it changed.
+priv fn run(mut connection: Connection, text: str, params: [sql.Val])
+    -> Outcome needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    if params.len() == 0 && !text.starts_with("SELECT") {
+        // The server cannot prepare statements such as `BEGIN`.
+        connection.command(0x03, text)?
+        return read_outcome(mut connection, false)?
+    }
+    let statement = prepare(mut connection, text)?
+    if statement.params != params.len() { fail sql.Error.Usage }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(statement.id)
+    body.push_byte(0)
+    body.push_u32_le(1)
+    if params.len() > 0 { push_params(mut body, params)? }
+    connection.command(0x17, body.view_of())?
+    read_outcome(mut connection, true)?
+}
+
+/// Finds a prepared statement or prepares it.
+priv fn prepare(mut connection: Connection, text: str) -> Prepared
+    needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    for i in 0..connection.texts.len() {
+        if connection.texts[i] == text { return connection.prepared[i] }
+    }
+    connection.command(0x16, text)?
+    let answer = connection.receive()?
+    check_error(mut answer)?
+    decode(try answer.skip(1))?
+    let id = decode(try answer.unsigned(4))?.to_u32()
+    let columns = decode(try answer.unsigned(2))?
+    let params = decode(try answer.unsigned(2))?
+    // The definitions of parameters and columns; each list ends with a mark.
+    for count in [params, columns] {
+        if count == 0 { continue }
+        for _ in 0..count + 1 { let _ = connection.receive()? }
+    }
+    let statement = Prepared { id, params }
+    if connection.texts.len() < MAX_STATEMENTS {
+        connection.texts.push(text.clone())
+        connection.prepared.push(statement)
+        return statement
+    }
+    let slot = connection.oldest
+    connection.oldest = (slot + 1) % MAX_STATEMENTS
+    let unused = std.bytes.Bytes.new()
+    unused.push_u32_le(connection.prepared[slot].id)
+    connection.command(0x19, unused.view_of())?
+    connection.texts[slot] = text.clone()
+    connection.prepared[slot] = statement
+    statement
+}
+
+/// Appends the `NULL` marks, types and values of the parameters.
+priv fn push_params(mut out: std.bytes.Bytes, params: [sql.Val])
+    fails { sql.Error } {
+    let marks: Vec<u8> = Vec.filled((params.len() + 7) / 8, 0)
+    let types = std.bytes.Bytes.new()
+    let values = std.bytes.Bytes.new()
+    for i in 0..params.len() {
+        let kind: u8 = match params[i] {
+            .Null => {
+                marks[i / 8] = marks[i / 8] | (1u8 << (i % 8).to_u8())
+                6
+            }
+            .Bool(flag) => {
+                values.push_byte(if flag { 1 } else { 0 })
+                1
+            }
+            .Int(number) => {
+                values.push_u64_le(number.to_u64())
+                8
+            }
+            .Real(number) => {
+                values.push_u64_le(std.f64.to_bits(number))
+                5
+            }
+            .Text(text) => {
+                push_length(mut values, text.len())
+                values.push_str(text)
+                253
+            }
+            .Bytes(bytes) => {
+                push_length(mut values, bytes.len())
+                values.push_bytes(bytes.view_of())
+                252
+            }
+            .Ext { .. } => fail sql.Error.Usage,
+        }
+        types.push_byte(kind)
+        types.push_byte(0)
+    }
+    out.push_bytes(marks.view_of())
+    out.push_byte(1)
+    out.push_bytes(types.view_of())
+    out.push_bytes(values.view_of())
+}
+
+/// Reads the answer to a statement.
+///
+/// Args:
+///     connection: Where the statement ran.
+///     binary: Whether rows come in the binary form of prepared statements.
+priv fn read_outcome(mut connection: Connection, binary: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let head = connection.receive()?
+    check_error(mut head)?
+    if decode(try head.peek())? == 0x00 {
+        decode(try head.skip(1))?
+        let changes = read_length(mut head)?
+        let generated = read_length(mut head)?
+        return Outcome {
+            cells: ferro.orm.Cells.new(0, []),
+            changes: changes.to_i64(),
+            generated: generated.to_i64(),
+        }
+    }
+    let count = read_length(mut head)?
+    let columns: Vec<Column> = []
+    for _ in 0..count { columns.push(read_column(connection.receive()?)?) }
+    let _ = connection.receive()?
+    let values: Vec<sql.Val> = []
+    let failure: Option<sql.Error> = .None
+    loop {
+        let message = connection.receive()?
+        let first = decode(try message.peek())?
+        if first == 0xFF { check_error(mut message)? }
+        // A row can start with this byte too, but is longer then.
+        if first == 0xFE && message.left() < 9 { break }
+        // Every row is received even after a problem, so that the
+        // connection stays in step.
+        if !binary || failure is .Some(_) { continue }
+        let row = try read_row(mut message, columns, mut values)
+        if row is .Err(problem) { failure = .Some(problem) }
+    }
+    if failure is .Some(problem) { fail problem }
+    Outcome {
+        cells: ferro.orm.Cells.new(count, move values),
+        changes: 0,
+        generated: 0,
+    }
+}
+
+/// Reads the definition of one column.
+priv fn read_column(move message: ferro.wire.Reader) -> Column
+    fails { sql.Error } {
+    // Catalog, schema, two table names and two column names.
+    for _ in 0..6 {
+        let length = read_length(mut message)?
+        decode(try message.skip(length))?
+    }
+    let _ = read_length(mut message)?
+    let charset = decode(try message.unsigned(2))?
+    decode(try message.skip(4))?
+    let kind = decode(try message.unsigned(1))?.to_u8()
+    let flags = decode(try message.unsigned(2))?
+    Column {
+        kind,
+        unsigned: flags & 0x20 != 0,
+        binary: charset == BINARY,
+    }
+}
+
+/// Reads one binary row.
+priv fn read_row(
+    mut message: ferro.wire.Reader,
+    columns: Vec<Column>,
+    mut values: Vec<sql.Val>,
+) fails { sql.Error } {
+    decode(try message.skip(1))?
+    // The marks of the first two bits are not used.
+    let marks = decode(try message.bytes((columns.len() + 9) / 8))?
+    for i in 0..columns.len() {
+        let bit = i + 2
+        if marks[bit / 8] & (1u8 << (bit % 8).to_u8()) != 0 {
+            values.push(sql.Val.Null)
+        } else {
+            values.push(read_value(mut message, columns[i])?)
+        }
+    }
+}
+
+/// Reads one binary value.
+priv fn read_value(mut message: ferro.wire.Reader, column: Column)
+    -> sql.Val fails { sql.Error } {
+    let size: u64 = match column.kind {
+        1 => 1,
+        2 | 13 => 2,
+        3 | 9 => 4,
+        8 => 8,
+        _ => 0,
+    }
+    if size > 0 {
+        if !column.unsigned {
+            return .Int(decode(try message.signed(size))?)
+        }
+        let number = decode(try message.unsigned(size))?
+        if number > std.i64.MAX.to_u64() { fail sql.Error.Decode }
+        return .Int(number.to_i64())
+    }
+    match column.kind {
+        4 => {
+            let bits = decode(try message.unsigned(4))?.to_u32()
+            .Real(std.f32.from_bits(bits).to_f64())
+        }
+        5 => .Real(decode(try message.double())?),
+        7 | 10 | 12 => .Text(read_date(mut message, column.kind == 10)?),
+        11 => .Text(read_time(mut message)?),
+        _ => {
+            let length = read_length(mut message)?
+            // Decimals and JSON are text, whatever their character set.
+            let is_text = !column.binary || column.kind is 0xF5 | 0xF6
+            if is_text {
+                .Text(decode(try message.text(length))?)
+            } else {
+                .Bytes(decode(try message.bytes(length))?)
+            }
+        }
+    }
+}
+
+/// Appends a number with at least `width` digits.
+priv fn push_digits(mut out: str, value: u64, width: u64) {
+    let text = "$value"
+    for _ in text.len()..std.num.max(width, text.len()) { out.push("0") }
+    out.push(text)
+}
+
+/// Reads a date, with its time unless `only_date`.
+priv fn read_date(mut message: ferro.wire.Reader, only_date: bool) -> str
+    fails { sql.Error } {
+    let length = decode(try message.unsigned(1))?
+    let parts: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+    let sizes: [u64; 7] = [2, 1, 1, 1, 1, 1, 4]
+    let used: u64 = 0
+    for i in 0..7 {
+        if used >= length { break }
+        parts[i] = decode(try message.unsigned(sizes[i]))?
+        used += sizes[i]
+    }
+    let out = ""
+    let marks = ["", "-", "-", "T", ":", ":", "."]
+    let widths: [u64; 7] = [4, 2, 2, 2, 2, 2, 6]
+    let count: u64 = if only_date { 3 } else if length > 7 { 7 } else { 6 }
+    for i in 0..count {
+        out.push(marks[i])
+        push_digits(mut out, parts[i], widths[i])
+    }
+    out
+}
+
+/// Reads a duration.
+priv fn read_time(mut message: ferro.wire.Reader) -> str
+    fails { sql.Error } {
+    let length = decode(try message.unsigned(1))?
+    if length == 0 { return "00:00:00" }
+    let negative = decode(try message.unsigned(1))? != 0
+    let days = decode(try message.unsigned(4))?
+    let hours = decode(try message.unsigned(1))? + days * 24
+    let out = if negative { "-" } else { "" }
+    push_digits(mut out, hours, 2)
+    for _ in 0..2 {
+        out.push(":")
+        push_digits(mut out, decode(try message.unsigned(1))?, 2)
+    }
+    if length > 8 {
+        out.push(".")
+        push_digits(mut out, decode(try message.unsigned(4))?, 6)
+    }
+    out
+}

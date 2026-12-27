@@ -147,13 +147,108 @@ pub fn Route.returns_json<T: ferro.validation.Validate>(
     move route: Route,
     status: u16,
 ) -> Route {
+    route.registry.output_mode(true)
     let schema = ferro.validation.Validate.schema<T>(mut route.registry)
+    route.registry.output_mode(false)
     route.operation.status = status
     route.operation.response = .Some(ferro.openapi.Content {
         media_type: JSON,
         schema,
     })
     route
+}
+
+/// Documents a further answer without a body.
+pub fn Route.responds(move route: Route, status: u16, description: str)
+    -> Route {
+    route.operation.responses.push(ferro.openapi.ResponseDoc {
+        status,
+        description: description.clone(),
+    })
+    route
+}
+
+/// Documents a further JSON answer of type `T`.
+pub fn Route.responds_json<T: ferro.validation.Validate>(
+    move route: Route,
+    status: u16,
+    description: str,
+) -> Route {
+    route.registry.output_mode(true)
+    let schema = ferro.validation.Validate.schema<T>(mut route.registry)
+    route.registry.output_mode(false)
+    route.operation.responses.push(ferro.openapi.ResponseDoc {
+        status,
+        description: description.clone(),
+        content: .Some(ferro.openapi.Content { media_type: JSON, schema }),
+    })
+    route
+}
+
+/// Documents the form read with [[form]].
+pub fn Route.form<T: ferro.validation.Validate>(move route: Route)
+    -> Route {
+    let schema = ferro.validation.Validate.schema<T>(mut route.registry)
+    route.operation.request = .Some(ferro.openapi.Content {
+        media_type: URLENCODED,
+        schema,
+    })
+    route
+}
+
+/// Adds an example of the request body, as JSON text.
+pub fn Route.example_body(move route: Route, name: str, value: str)
+    -> Route {
+    if route.operation.request is .Some(content) {
+        let changed = content.clone()
+        changed.examples.push(ferro.openapi.Example {
+            name: name.clone(),
+            value: value.clone(),
+        })
+        route.operation.request = .Some(changed)
+    }
+    route
+}
+
+/// Adds an example of the successful answer, as JSON text.
+pub fn Route.example_response(move route: Route, name: str, value: str)
+    -> Route {
+    if route.operation.response is .Some(content) {
+        let changed = content.clone()
+        changed.examples.push(ferro.openapi.Example {
+            name: name.clone(),
+            value: value.clone(),
+        })
+        route.operation.response = .Some(changed)
+    }
+    route
+}
+
+/// Documents that the route needs credentials of a scheme.
+///
+/// It only documents: read and check them in the handler, for example with
+/// [[bearer]]. Several calls mean that any one of the schemes is enough.
+///
+/// Args:
+///     route: The route.
+///     scheme: Name given to [[Api.security]].
+///
+/// Returns:
+///     The route.
+pub fn Route.secured(move route: Route, scheme: str) -> Route {
+    route.operation.security.push(ferro.openapi.Requirement {
+        scheme: scheme.clone(),
+    })
+    route
+}
+
+/// Documents a way to log in, for [[Route.secured]].
+pub fn Api.security(
+    mut api: Api,
+    name: str,
+    move scheme: ferro.openapi.SecurityScheme,
+) {
+    api.document.add_scheme(name, move scheme)
 }
 
 /// Documents that the handler can answer with an [[ApiError]].

@@ -1,0 +1,205 @@
+/// A shop with related tables, reports, a cache and a command line.
+namespace examples.shop
+
+/// A product for sale.
+@derive(ferro.orm.Model, ferro.validation.Validate)
+@ferro.orm.Model(table: "products", ordering: "id")
+struct Product {
+    @ferro.orm.Model(primary_key: true, auto: true)
+    id: i64 = 0,
+    @ferro.orm.Model(unique: true)
+    name: str,
+    /// Price of one piece in cents.
+    @ferro.validation.Validate(ge: 1)
+    price: i64,
+}
+
+/// A sale of one product.
+@derive(ferro.orm.Model, ferro.validation.Validate, Copy)
+@ferro.orm.Model(table: "sales", ordering: "id")
+struct Sale {
+    @ferro.orm.Model(primary_key: true, auto: true)
+    id: i64 = 0,
+    @ferro.orm.Model(references: "products.id", index: true)
+    product_id: i64,
+    @ferro.validation.Validate(ge: 1)
+    pieces: i64,
+}
+
+/// What a product has earned.
+@derive(ferro.validation.Validate)
+struct Earning {
+    name: str,
+    pieces: i64,
+}
+
+/// The settings, from `ferrocrit.toml`, `.env` or the environment.
+@derive(config.Config)
+struct Settings {
+    @config.Config(key: "database.path", env: "DATABASE_PATH")
+    database: str = "shop.db",
+}
+
+/// Route numbers, in the order `Shop.routes` adds them.
+priv const PRODUCTS: u32 = 0
+priv const ADD: u32 = 1
+priv const SELL: u32 = 2
+
+/// The application.
+pub layer Shop: ferro.core.App
+    needs { ferro.cache.Store, ferro.orm.Backend } {
+    fn info() -> ferro.openapi.Info {
+        ferro.openapi.Info { title: "Shop", version: "1.0.0" }
+    }
+
+    fn routes(mut api: ferro.core.Api) {
+        let products = api.route(.Get, "/products", "list_products")
+            .query<ferro.core.CursorQuery>()
+            .returns_json<ferro.core.CursorPage<Product>>(200)
+            .fallible()
+        api.add(move products)
+        let add = api.route(.Post, "/products", "add_product")
+            .body<Product>()
+            .returns_json<Product>(201)
+            .fallible()
+            .blocking()
+        api.add(move add)
+        let sell = api.route(.Post, "/sales", "sell")
+            .body<Sale>()
+            .returns_json<Sale>(201)
+            .fallible()
+            .blocking()
+        api.add(move sell)
+        let earnings = api.route(.Get, "/earnings", "earnings")
+            .summary("Pieces sold per product; at most a minute old.")
+            .returns_json<Vec<Earning>>(200)
+            .fallible()
+            .blocking()
+        api.add(move earnings)
+    }
+
+    fn handle(mut req: http.Request, route: u32) -> http.Response
+        fails { ferro.core.ApiError } {
+        match route {
+            PRODUCTS => {
+                let query = ferro.core.query<ferro.core.CursorQuery>(req)?
+                let products = ferro.orm.objects<Product>()
+                ferro.core.reply(
+                    200,
+                    ferro.core.paginate_after(products, query)?,
+                )
+            }
+            ADD => add(ferro.core.json_body<Product>(req)?)?
+            SELL => sell(ferro.core.json_body<Sale>(req)?)?
+            _ => ferro.core.reply(200, earnings()?)
+        }
+    }
+}
+
+/// Stores a product.
+priv fn add(product: Product) -> http.Response needs { ferro.orm.Backend }
+    fails { ferro.core.ApiError } {
+    let stored = ferro.orm.objects<Product>().create(product) catch {
+        problem => fail ferro.core.ApiError.from_orm(problem),
+    }
+    ferro.core.reply(201, stored)
+}
+
+/// Stores a sale.
+priv fn sell(sale: Sale) -> http.Response needs { ferro.orm.Backend }
+    fails { ferro.core.ApiError } {
+    let stored = ferro.orm.objects<Sale>().create(sale) catch {
+        problem => fail ferro.core.ApiError.from_orm(problem),
+    }
+    ferro.core.reply(201, stored)
+}
+
+/// Counts the pieces sold per product, with one query.
+priv fn earnings() -> Vec<Earning>
+    needs { ferro.cache.Store, ferro.orm.Backend }
+    fails { ferro.core.ApiError } {
+    if ferro.cache.get<Vec<Earning>>("earnings") is .Some(kept) {
+        return kept
+    }
+    let name = ferro.orm.field<Product>("name")
+    let pieces = ferro.orm.sum(ferro.orm.field<Sale>("pieces"))
+    let sales = ferro.orm.objects<Sale>()
+    let sold = ferro.orm.join<Sale, Product>(sales, "product_id")
+    let report = sold.select([name.named("name"), pieces.named("pieces")])
+    let rows = report.rows<(str, i64)>() catch {
+        problem => fail ferro.core.ApiError.from_orm(problem),
+    }
+    let out: Vec<Earning> = []
+    for (name, pieces) in rows {
+        out.push(Earning { name: name.clone(), pieces })
+    }
+    ferro.cache.put("earnings", out, 60_000)
+    out
+}
+
+/// The history of the database.
+priv fn migrations() -> Vec<ferro.orm.Migration> {
+    [
+        ferro.orm.Migration {
+            version: 1,
+            name: "create products",
+            up: ["CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, price INTEGER NOT NULL)"],
+            down: ["DROP TABLE products"],
+        },
+        ferro.orm.Migration {
+            version: 2,
+            name: "create sales",
+            up: [
+                "CREATE TABLE sales (id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER NOT NULL REFERENCES products (id), pieces INTEGER NOT NULL)",
+                "CREATE INDEX sales_product_id ON sales (product_id)",
+            ],
+            down: ["DROP TABLE sales"],
+        },
+    ]
+}
+
+/// Runs the command line; see `help`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let server = ferro.config.load<ferro.config.ServerSettings>(
+                ferro.config.Sources { env: ferro.config.server_env() },
+            )?
+            let settings = ferro.config.load<Settings>(
+                ferro.config.Sources { env: ["DATABASE_PATH"] },
+            )?
+            let project = ferro.cli.Project {
+                server: server.serve_config() ?? ferro.core.ServeConfig {},
+                migrations: migrations(),
+                tables: [
+                    ferro.orm.table_def<Product>(),
+                    ferro.orm.table_def<Sale>(),
+                ],
+            }
+            provide {
+                ferro.sqlite.Open(
+                    settings.database,
+                    ferro.sqlite.OpenOptions {},
+                ),
+                ferro.cache.Store.Memory(1000),
+                ferro.core.Jobs.None,
+                ferro.core.Topics.None,
+                Shop,
+                ferro.core.Adapter,
+            } {
+                ferro.cli.run(std.os.args(), project)
+            }
+        } catch {
+            config.Error { issues } => {
+                for issue in issues {
+                    std.sys.Stdio.eprintln(std.text.show(issue))
+                }
+                1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("The database cannot be opened")
+                1
+            }
+        }
+    }
+}

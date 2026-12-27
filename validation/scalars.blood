@@ -1,0 +1,138 @@
+/// [[Validate]] for dates, instants, UUIDs and decimals.
+///
+/// All of them travel as JSON strings, so no digit is lost.
+namespace ferro.validation
+
+/// Returns the text of a string input, or records a type error.
+priv fn scalar_text(
+    input: std.json.Value,
+    mut ctx: Context,
+    code: str,
+    expected: str,
+) -> str fails { Invalid } {
+    let .Str { value } = input else {
+        wrong_type(mut ctx, code, expected, input)?
+        fail Invalid {}
+    }
+    value.trim()
+}
+
+/// A calendar date such as `"2026-12-27"`.
+impl Validate for std.time.Date {
+    fn read(input: std.json.Value, mut ctx: Context) -> std.time.Date
+        fails { Invalid } {
+        let text = scalar_text(input, mut ctx, "date_type", "a date")?
+        std.time.parse_date(text) catch {
+            std.Malformed { .. } => {
+                ctx.error("date_parsing", "expected a date as YYYY-MM-DD")
+                fail Invalid {}
+            }
+        }
+    }
+    fn write(value: std.time.Date, mut out: str) {
+        out.push("\"")
+        std.time.push_date(mut out, value)
+        out.push("\"")
+    }
+    fn check(value: std.time.Date, mut ctx: Context) {}
+    fn schema(mut registry: SchemaRegistry) -> str {
+        r#"{"type":"string","format":"date"}"#
+    }
+    fn describe(mut shape: ObjectShape, mut registry: SchemaRegistry) {}
+}
+
+/// An instant such as `"2026-12-27T08:00:00Z"`; written in UTC.
+impl Validate for std.time.Timestamp {
+    fn read(input: std.json.Value, mut ctx: Context) -> std.time.Timestamp
+        fails { Invalid } {
+        let text = scalar_text(
+            input,
+            mut ctx,
+            "datetime_type",
+            "a date and time",
+        )?
+        std.time.parse_rfc3339(text) catch {
+            std.Malformed { .. } => {
+                ctx.error(
+                    "datetime_parsing",
+                    "expected a date and time with an offset (RFC 3339)",
+                )
+                fail Invalid {}
+            }
+        }
+    }
+    fn write(value: std.time.Timestamp, mut out: str) {
+        out.push("\"")
+        out.push(std.time.format_rfc3339(value))
+        out.push("\"")
+    }
+    fn check(value: std.time.Timestamp, mut ctx: Context) {}
+    fn schema(mut registry: SchemaRegistry) -> str {
+        r#"{"type":"string","format":"date-time"}"#
+    }
+    fn describe(mut shape: ObjectShape, mut registry: SchemaRegistry) {}
+}
+
+impl Validate for std.Uuid {
+    fn read(input: std.json.Value, mut ctx: Context) -> std.Uuid
+        fails { Invalid } {
+        let text = scalar_text(input, mut ctx, "uuid_type", "a UUID")?
+        std.Uuid.parse(text) catch {
+            std.Malformed { .. } => {
+                ctx.error("uuid_parsing", "input is not a valid UUID")
+                fail Invalid {}
+            }
+        }
+    }
+    fn write(value: std.Uuid, mut out: str) {
+        out.push("\"")
+        value.push_text(mut out)
+        out.push("\"")
+    }
+    fn check(value: std.Uuid, mut ctx: Context) {}
+    fn schema(mut registry: SchemaRegistry) -> str {
+        r#"{"type":"string","format":"uuid"}"#
+    }
+    fn describe(mut shape: ObjectShape, mut registry: SchemaRegistry) {}
+}
+
+/// An exact decimal, sent as a number or as text and written as text.
+impl Validate for decimal.Decimal {
+    fn read(input: std.json.Value, mut ctx: Context) -> decimal.Decimal
+        fails { Invalid } {
+        let text = match input {
+            .Number { value } => value.text.clone(),
+            .Str { value } if ctx.allows_text_coercion() => value.trim(),
+            _ => {
+                wrong_type(mut ctx, "decimal_type", "a decimal", input)?
+                ""
+            }
+        }
+        decimal.Decimal.parse_exact(text) catch {
+            std.Malformed { .. } => {
+                ctx.error("decimal_parsing", "input is not a valid decimal")
+                fail Invalid {}
+            }
+            _ => {
+                ctx.error(
+                    "decimal_max_digits",
+                    "decimal has more digits than can be stored exactly",
+                )
+                fail Invalid {}
+            }
+        }
+    }
+    fn write(value: decimal.Decimal, mut out: str) {
+        out.push("\"")
+        out.push(value.to_str())
+        out.push("\"")
+    }
+    fn check(value: decimal.Decimal, mut ctx: Context) {}
+    fn schema(mut registry: SchemaRegistry) -> str {
+        if registry.is_output() {
+            return r#"{"type":"string","format":"decimal"}"#
+        }
+        r#"{"anyOf":[{"type":"number"},{"type":"string","format":"decimal"}]}"#
+    }
+    fn describe(mut shape: ObjectShape, mut registry: SchemaRegistry) {}
+}

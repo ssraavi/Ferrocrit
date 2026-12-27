@@ -1,0 +1,227 @@
+/// Writes of many rows with few statements.
+namespace ferro.orm
+
+/// Most rows written by one statement.
+priv const ROWS_PER_STATEMENT: u64 = 1000
+
+/// Returns how many rows fit into one statement.
+priv fn rows_per_statement(columns: u64) -> u64 needs { Backend } {
+    let bound = Backend.dialect().caps().max_bind_params
+    let fits = bound / std.num.max(columns, 1)
+    std.num.max(std.num.min(fits, ROWS_PER_STATEMENT), 1)
+}
+
+/// Inserts rows, all or none of them.
+///
+/// Args:
+///     set: Names the table; its filters do not matter.
+///     rows: The rows; database-generated fields are ignored.
+///
+/// Returns:
+///     The number of rows stored.
+pub fn QuerySet.bulk_create<M: Model>(set: QuerySet<M>, rows: Vec<M>) -> i64
+    from {} needs { Backend } fails { Error } {
+    insert_rows<M>(set.plan.table, rows, .Fail)?
+}
+
+/// Inserts rows and skips the ones that violate a uniqueness rule.
+///
+/// Returns:
+///     The number of rows stored.
+pub fn QuerySet.create_missing<M: Model>(set: QuerySet<M>, rows: Vec<M>)
+    -> i64 from {} needs { Backend } fails { Error } {
+    insert_rows<M>(set.plan.table, rows, .Ignore)?
+}
+
+/// Inserts rows, or overwrites the ones that exist.
+///
+/// Args:
+///     set: Names the table; its filters do not matter.
+///     rows: The rows.
+///     key: Columns of the unique index that tells whether a row exists.
+///     update: Columns to overwrite in a row that does.
+///
+/// Returns:
+///     The number the database reports. MySQL counts an overwritten row
+///     twice.
+pub fn QuerySet.upsert<M: Model>(
+    set: QuerySet<M>,
+    rows: Vec<M>,
+    move key: Vec<str>,
+    move update: Vec<str>,
+) -> i64 from {} needs { Backend } fails { Error } {
+    if key.is_empty() || update.is_empty() {
+        fail Error.Database(sql.Error.Usage)
+    }
+    insert_rows<M>(set.plan.table, rows, .Update { key, update })?
+}
+
+/// Inserts rows in as many statements as needed, in one transaction.
+priv fn insert_rows<M: Model>(
+    table: str,
+    rows: Vec<M>,
+    conflict: OnConflict,
+) -> i64 from {} needs { Backend } fails { Error } {
+    if rows.is_empty() { return 0 }
+    let size = rows_per_statement(Model.columns<M>().len())
+    if rows.len() <= size {
+        return insert_chunk<M>(0, table, rows, 0, rows.len(), conflict)?
+    }
+    let tx = begin_or_fail()?
+    settle(tx, try insert_chunks<M>(tx, table, rows, size, conflict))?
+}
+
+/// Commits a transaction that worked and rolls back one that did not.
+priv fn settle(tx: u64, result: Result<i64, Error>) -> i64
+    needs { Backend } fails { Error } {
+    let end = match result {
+        .Ok(_) => try commit_or_fail(tx),
+        .Err(problem) => Result<(), Error>.Err(problem),
+    }
+    if end is .Err(_) { let _ = (try Backend.rollback(tx)).ok() }
+    end?
+    result?
+}
+
+/// Inserts rows, `size` at a time.
+priv fn insert_chunks<M: Model>(
+    tx: u64,
+    table: str,
+    rows: Vec<M>,
+    size: u64,
+    conflict: OnConflict,
+) -> i64 from {} needs { Backend } fails { Error } {
+    let stored: i64 = 0
+    let from: u64 = 0
+    while from < rows.len() {
+        let end = std.num.min(from + size, rows.len())
+        stored += insert_chunk<M>(tx, table, rows, from, end, conflict)?
+        from = end
+    }
+    stored
+}
+
+/// Inserts `rows[from..end]` with one statement.
+///
+/// Args:
+///     tx: The transaction to use; 0 for none.
+priv fn insert_chunk<M: Model>(
+    tx: u64,
+    table: str,
+    rows: Vec<M>,
+    from: u64,
+    end: u64,
+    conflict: OnConflict,
+) -> i64 from {} needs { Backend } fails { Error } {
+    let values: Vec<Vec<Assignment>> = Vec.with_capacity(end - from)
+    for i in from..end { values.push(Model.values<M>(rows[i])) }
+    try {
+        let query = compile_bulk_insert(
+            table,
+            values.view_of(),
+            conflict,
+            Backend.dialect(),
+        )?
+        let all: Vec<Assignment> = []
+        if Backend.observes() {
+            for row in move values { all.append_move(move row) }
+        }
+        observed(table, .Create, all.view_of(), { =>
+            execute_at(tx, query)?
+        })?
+    } catch {
+        problem => fail Error.Database(problem),
+    }
+}
+
+/// Runs a write inside transaction `tx`, or on its own when that is 0.
+priv fn execute_at(tx: u64, query: Compiled) -> i64 needs { Backend }
+    fails { sql.Error } {
+    let params = query.params.view_of()
+    if tx == 0 { return Backend.execute(query.text, params)? }
+    Backend.execute_in(tx, query.text, params)?
+}
+
+/// Stores the current values of some columns of many rows.
+///
+/// Rows are found by primary key. All are changed or none.
+///
+/// Args:
+///     set: Names the table; its filters do not matter.
+///     rows: The rows with their new values.
+///     columns: The columns to store.
+///
+/// Returns:
+///     The number of rows changed.
+pub fn QuerySet.bulk_update<M: Model>(
+    set: QuerySet<M>,
+    rows: Vec<M>,
+    columns: Vec<str>,
+) -> i64 from {} needs { Backend } fails { Error } {
+    if rows.is_empty() || columns.is_empty() { return 0 }
+    // Each row binds its key and value once per column, and the key again.
+    let size = rows_per_statement(columns.len() * 2 + 1)
+    let tx = begin_or_fail()?
+    settle(tx, try update_chunks<M>(tx, rows, size, columns))?
+}
+
+/// Updates rows, `size` at a time.
+priv fn update_chunks<M: Model>(
+    tx: u64,
+    rows: Vec<M>,
+    size: u64,
+    columns: Vec<str>,
+) -> i64 from {} needs { Backend } fails { Error } {
+    let changed: i64 = 0
+    let from: u64 = 0
+    while from < rows.len() {
+        let end = std.num.min(from + size, rows.len())
+        let query = compile_cases<M>(rows, from, end, columns) catch {
+            problem => fail Error.Database(problem),
+        }
+        changed += observed(Model.table<M>(), .Update, [], { =>
+            execute_at(tx, query)?
+        }) catch { problem => fail Error.Database(problem) }
+        from = end
+    }
+    changed
+}
+
+/// Compiles one `UPDATE` that sets a different value in each row.
+priv fn compile_cases<M: Model>(
+    rows: Vec<M>,
+    from: u64,
+    end: u64,
+    columns: Vec<str>,
+) -> Compiled from {} needs { Backend } fails { sql.Error } {
+    let key = Model.key<M>()
+    let keys: Vec<Expr> = []
+    for i in from..end { keys.push(Model.key_of<M>(rows[i])) }
+    let changes: Vec<Assignment> = []
+    for column in columns {
+        let kind = kind_of<M>(column)?
+        let arms: Vec<(Expr, Expr)> = []
+        for i in from..end {
+            // PostgreSQL takes a bare parameter in a `CASE` for text.
+            let value = value_of<M>(rows[i], column).cast(kind)
+            arms.push((keys[i - from].clone(), value))
+        }
+        changes.push(assign_expr(column, Expr.Match {
+            key: Box.new(col(key)),
+            arms,
+            otherwise: Box.new(col(column)),
+        }))
+    }
+    let plan = Plan.from_table(Model.table<M>())
+    plan.filters.push(.In { left: Box.new(col(key)), values: keys })
+    compile_update(plan, key, changes.view_of(), Backend.dialect())?
+}
+
+/// Returns the storage class of a column; fails when there is none.
+priv fn kind_of<M: Model>(name: str) -> ColumnKind from {}
+    fails { sql.Error } {
+    for column in Model.columns<M>() {
+        if column.name == name { return column.kind }
+    }
+    fail sql.Error.Usage
+}

@@ -1,0 +1,301 @@
+/// A chat with WebSockets, event streams, logins, uploads and jobs.
+namespace examples.chat
+
+/// A stored message.
+@derive(ferro.orm.Model, ferro.validation.Validate)
+@ferro.orm.Model(table: "messages", ordering: "id")
+struct Message {
+    @ferro.orm.Model(primary_key: true, auto: true)
+    id: i64 = 0,
+    @ferro.orm.Model(index: true)
+    room: str,
+    author: str,
+    @ferro.validation.Validate(output: "body")
+    text: str,
+}
+
+/// Request body for posting a message.
+@derive(ferro.validation.Validate)
+struct NewMessage {
+    @ferro.validation.Validate(min_length: 1, max_length: 500)
+    text: str,
+}
+
+/// The login form.
+@derive(ferro.validation.Validate)
+struct Login {
+    @ferro.validation.Validate(pattern: "^[a-z]{2,20}$")
+    name: str,
+}
+
+/// What is known about an uploaded file.
+@derive(ferro.validation.Validate)
+struct Uploaded {
+    filename: str,
+    size: u64,
+}
+
+/// Route numbers, in the order `Chat.routes` adds them.
+priv const LOGIN: u32 = 0
+priv const HISTORY: u32 = 1
+priv const POST: u32 = 2
+priv const EVENTS: u32 = 3
+priv const SOCKET: u32 = 4
+priv const UPLOAD: u32 = 5
+
+/// Cookie settings. Read the secret from the environment in a real
+/// application.
+priv fn sessions() -> ferro.core.SessionConfig {
+    ferro.core.SessionConfig {
+        secret: "example-secret-that-is-not-a-secret",
+        secure: false,
+    }
+}
+
+/// The application.
+pub layer Chat: ferro.core.App
+    needs {
+        ferro.core.Jobs,
+        ferro.core.Topics,
+        ferro.orm.Backend,
+        std.sys.Clock,
+        std.sys.Stdio,
+    } {
+    fn info() -> ferro.openapi.Info {
+        ferro.openapi.Info { title: "Chat", version: "1.0.0" }
+    }
+
+    fn routes(mut api: ferro.core.Api) {
+        api.security("session", .ApiKey { place: .Cookie, name: "session" })
+        let login = api.route(.Post, "/login", "login")
+            .form<Login>()
+            .returns_text(200)
+            .fallible()
+        api.add(move login)
+        let history = api.route(.Get, "/rooms/{room}", "history")
+            .path<str>("room")
+            .query<ferro.core.PageQuery>()
+            .returns_json<ferro.core.Page<Message>>(200)
+            .fallible()
+            .blocking()
+        api.add(move history)
+        let post = api.route(.Post, "/rooms/{room}", "post_message")
+            .path<str>("room")
+            .body<NewMessage>()
+            .example_body("greeting", "{\"text\":\"Hello!\"}")
+            .returns_json<Message>(201)
+            .responds(401, "Not logged in")
+            .secured("session")
+            .fallible()
+            .blocking()
+        api.add(move post)
+        let events = api.route(.Get, "/rooms/{room}/events", "events")
+            .path<str>("room")
+        api.add(move events)
+        let socket = api.route(.Get, "/rooms/{room}/socket", "socket")
+            .path<str>("room")
+        api.add(move socket)
+        let upload = api.route(.Post, "/files", "upload")
+            .returns_json<Vec<Uploaded>>(200)
+            .fallible()
+        api.add(move upload)
+    }
+
+    fn handle(mut req: http.Request, route: u32) -> http.Response
+        fails { ferro.core.ApiError } {
+        match route {
+            LOGIN => login(req)?
+            HISTORY => history(req)?
+            POST => post(req)?
+            EVENTS => ferro.core.event_stream(
+                [ferro.core.path<str>(req, 0)?],
+                [ferro.core.Event { name: "ready", data: "" }],
+            )
+            SOCKET => {
+                let room = ferro.core.path<str>(req, 0)?
+                ferro.core.accept_socket(req, room, [])?
+            }
+            _ => upload(req)?
+        }
+    }
+
+    fn on_start() fails { ferro.core.ApiError } {
+        let table = ferro.orm.create_table<Message>(.Sqlite)
+        ferro.orm.Backend.script(table) catch {
+            _ => fail ferro.core.ApiError.internal(),
+        }
+    }
+
+    fn on_stop() { std.sys.Stdio.eprintln("Stopped") }
+
+    fn on_job(job: ferro.core.Job) {
+        std.sys.Stdio.eprintln("Job ${job.name}: ${job.payload}")
+    }
+
+    fn on_socket(
+        mut socket: ferro.core.Socket,
+        event: ferro.core.SocketEvent,
+    ) {
+        match event {
+            .Opened => {
+                let room = socket.state.clone()
+                socket.subscribe(room)
+                socket.send("Welcome to $room")
+            }
+            .Text(text) => {
+                let news = ferro.core.Event {
+                    name: "said",
+                    data: text.clone(),
+                }
+                ferro.core.Topics.publish(socket.state, news)
+            }
+            .Binary(data) => socket.send_bytes(data.view_of())
+            .Closed => {}
+        }
+    }
+}
+
+/// Starts a session.
+priv fn login(req: http.Request) -> http.Response needs { std.sys.Clock }
+    fails { ferro.core.ApiError } {
+    let form = ferro.core.form<Login>(req)?
+    let session = ferro.core.Session.new()
+    session.set("name", form.name)
+    let answer = ferro.core.text(200, "Hello, ${form.name}!")
+    ferro.core.save_session(move answer, session, sessions())?
+}
+
+/// Lists the messages of a room.
+priv fn history(req: http.Request) -> http.Response
+    needs { ferro.orm.Backend } fails { ferro.core.ApiError } {
+    let room = ferro.core.path<str>(req, 0)?
+    let query = ferro.core.query<ferro.core.PageQuery>(req)?
+    let messages = ferro.orm.objects<Message>()
+        .filter(ferro.orm.col("room").eq(room))
+    ferro.core.reply(200, ferro.core.paginate(messages, query)?)
+}
+
+/// Stores a message, tells the room and queues a job.
+priv fn post(req: http.Request) -> http.Response
+    needs {
+        ferro.core.Jobs,
+        ferro.core.Topics,
+        ferro.orm.Backend,
+        std.sys.Clock,
+    }
+    fails { ferro.core.ApiError } {
+    let room = ferro.core.path<str>(req, 0)?
+    let session = ferro.core.load_session(req, sessions())?
+    let refusal = ferro.core.ApiError.unauthorized("Session", "Log in first.")
+    let author = session.get("name") ?? fail refusal
+    let body = ferro.core.json_body<NewMessage>(req)?
+    let draft = Message { room: room.clone(), author, text: body.text }
+    let stored = ferro.orm.objects<Message>().create(draft) catch {
+        problem => fail ferro.core.ApiError.from_orm(problem),
+    }
+    let data = ferro.validation.to_json(stored)
+    let news = ferro.core.Event { name: "message", id: "${stored.id}", data }
+    ferro.core.Topics.publish(room, news)
+    let _ = ferro.core.Jobs.enqueue("notify", "${stored.id}")
+    ferro.core.reply(201, stored)
+}
+
+/// Describes the uploaded files.
+priv fn upload(req: http.Request) -> http.Response
+    fails { ferro.core.ApiError } {
+    let list: Vec<Uploaded> = []
+    for file in ferro.core.read_form(req)?.files {
+        list.push(Uploaded {
+            filename: file.filename.clone(),
+            size: file.data.len(),
+        })
+    }
+    ferro.core.reply(200, list)
+}
+
+/// Serves with the command line `PORT PUBLIC [http2] [CHAIN KEY]`.
+priv fn run(port: u16, args: Vec<str>)
+    needs {
+        ferro.core.App,
+        ferro.core.Jobs,
+        ferro.core.Topics,
+        http.App,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Signals,
+        std.tasks.Tasks,
+    }
+    fails { ferro.core.ServeError } {
+    let certificate: Option<ferro.core.Certificate> = .None
+    if args.len() > 3 {
+        let chain = args[args.len() - 2]
+        let key = args[args.len() - 1]
+        certificate = .Some(ferro.core.Certificate.load(chain, key)?)
+    }
+    if args.len() % 2 == 1 {
+        let config = ferro.core.Http2Config { port }
+        return ferro.core.serve_http2(config, certificate)?
+    }
+    let config = ferro.core.ServeConfig { port, workers: 2 }
+    let extras = ferro.core.LiveConfig { certificate }
+    ferro.core.serve_live(config, extras)?
+}
+
+/// Runs the chat; see [[run]] for the arguments.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln(
+                "usage: chat PORT PUBLIC [http2] [CHAIN KEY]",
+            )
+            return 2
+        }
+        let port = std.num.parse_u16(args[0]) ?? 8000
+        let files = ferro.core.StaticOptions {
+            prefix: "/static",
+            folder: args[1].clone(),
+        }
+        let limit = ferro.core.RateLimitOptions {
+            per_second: 50,
+            burst: 200,
+            header: "X-Client",
+        }
+        let cors = http.CorsConfig { allow_origins: ["https://a.example"] }
+        try {
+            provide {
+                ferro.sqlite.Memory,
+                ferro.core.Topics.Memory,
+                ferro.core.Jobs.Memory(1000),
+                ferro.core.Readiness.Database,
+                ferro.core.RequestLog.Stderr,
+                Chat,
+                ferro.core.Adapter,
+                ferro.core.HealthChecks,
+                ferro.core.StaticFiles(files),
+                ferro.core.Compress(ferro.core.CompressOptions {}),
+                ferro.core.RateLimit(limit),
+                ferro.core.Cors(cors),
+                ferro.core.SecureHeaders(ferro.core.SecurityPolicy {}),
+                ferro.core.RequestIds,
+                ferro.core.AccessLog,
+            } {
+                run(port, args) catch {
+                    problem => {
+                        std.sys.Stdio.eprintln(problem.describe())
+                        return 1
+                    }
+                }
+            }
+            0
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("The application cannot be set up")
+                1
+            }
+        }
+    }
+}

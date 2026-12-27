@@ -15,11 +15,13 @@ priv struct Writer {
     priv dialect: sql.Dialect,
     priv text: str,
     priv params: Vec<sql.Val>,
+    /// Table that plain columns belong to; empty when only one is read.
+    priv scope: str,
 }
 
 /// Starts an empty statement.
 priv fn writer(dialect: sql.Dialect) -> Writer {
-    Writer { dialect, text: std.text.with_capacity(128), params: [] }
+    Writer { dialect, text: std.text.with_capacity(128), params: [], scope: "" }
 }
 
 /// Returns the finished statement.
@@ -77,7 +79,10 @@ priv fn operator_text(op: Operator) -> str {
 /// Appends an expression.
 priv fn Writer.expr(mut w: Writer, e: Expr) fails { sql.Error } {
     match e {
-        .Column(name) => w.ident(name),
+        .Column(name) => w.column(name),
+        .Field { table, name } => w.qualified(table, name),
+        .Alias(name) => w.ident(name),
+        .Count(number) => w.text.push_u64(number),
         .Value(value) => w.bind(value),
         .Invalid(problem) => fail problem,
         .Binary { op, left, right } => {
@@ -108,7 +113,125 @@ priv fn Writer.expr(mut w: Writer, e: Expr) fails { sql.Error } {
         .Text { left, lookup, needle } => {
             w.text_lookup(left.view(), lookup, needle)?
         }
+        .Call { function, args, distinct } => {
+            w.call(function, args.view_of(), distinct)?
+        }
+        .Cast { inner, kind } => {
+            w.text.push("CAST(")
+            w.expr(inner.view())?
+            w.text.push(" AS ")
+            w.text.push(cast_sql(kind, w.dialect))
+            w.text.push(")")
+        }
+        .Over { function, partition, order } => {
+            w.expr(function.view())?
+            w.window(partition.view_of(), order.view_of())?
+        }
+        .Query(plan) => w.nested("(", plan.view())?,
+        .Exists(plan) => w.nested("EXISTS (", plan.view())?,
+        .InQuery { left, query } => {
+            w.text.push("(")
+            w.expr(left.view())?
+            w.nested(" IN (", query.view())?
+            w.text.push(")")
+        }
+        .Match { key, arms, otherwise } => {
+            w.text.push("CASE ")
+            w.expr(key.view())?
+            for (candidate, result) in arms {
+                w.text.push(" WHEN ")
+                w.expr(candidate)?
+                w.text.push(" THEN ")
+                w.expr(result)?
+            }
+            w.text.push(" ELSE ")
+            w.expr(otherwise.view())?
+            w.text.push(" END")
+        }
+        .Proposed(name) => w.proposed(name),
     }
+}
+
+/// Appends a column of the table being read.
+priv fn Writer.column(mut w: Writer, name: str) {
+    if !w.scope.is_empty() {
+        let table = w.scope.clone()
+        w.ident(table)
+        w.text.push(".")
+    }
+    w.ident(name)
+}
+
+/// Appends a column with its table.
+priv fn Writer.qualified(mut w: Writer, table: str, name: str) {
+    w.ident(table)
+    w.text.push(".")
+    w.ident(name)
+}
+
+/// Appends the value that an upsert tried to store.
+priv fn Writer.proposed(mut w: Writer, name: str) {
+    if w.dialect is .Mysql {
+        w.text.push("VALUES(")
+        w.ident(name)
+        w.text.push(")")
+    } else {
+        w.text.push("excluded.")
+        w.ident(name)
+    }
+}
+
+/// Appends a function call.
+priv fn Writer.call(
+    mut w: Writer,
+    function: Function,
+    args: [Expr],
+    distinct: bool,
+) fails { sql.Error } {
+    w.text.push(function_text(function))
+    w.text.push(if distinct { "(DISTINCT " } else { "(" })
+    if function is .CountRows { w.text.push("*") }
+    w.list(args)?
+    w.text.push(")")
+}
+
+/// Appends expressions separated by commas.
+priv fn Writer.list(mut w: Writer, items: [Expr]) fails { sql.Error } {
+    for i in 0..items.len() {
+        if i > 0 { w.text.push(", ") }
+        w.expr(items[i])?
+    }
+}
+
+/// Appends ` OVER (...)`.
+priv fn Writer.window(mut w: Writer, partition: [Expr], order: [Order])
+    fails { sql.Error } {
+    w.text.push(" OVER (")
+    if partition.len() > 0 {
+        w.text.push("PARTITION BY ")
+        w.list(partition)?
+        if order.len() > 0 { w.text.push(" ") }
+    }
+    w.ordering("ORDER BY ", order)?
+    w.text.push(")")
+}
+
+/// Appends ordering terms after `head`, or nothing when there are none.
+priv fn Writer.ordering(mut w: Writer, head: str, terms: [Order])
+    fails { sql.Error } {
+    for i in 0..terms.len() {
+        w.text.push(if i == 0 { head } else { ", " })
+        w.expr(terms[i].expr)?
+        w.text.push(if terms[i].descending { " DESC" } else { " ASC" })
+    }
+}
+
+/// Appends a query inside parentheses, opened by `head`.
+priv fn Writer.nested(mut w: Writer, head: str, plan: Plan)
+    fails { sql.Error } {
+    w.text.push(head)
+    w.select(plan)?
+    w.text.push(")")
 }
 
 /// Returns whether `e` is a bound `NULL`.
@@ -190,6 +313,9 @@ priv fn Writer.text_lookup(
     if w.dialect is .Sqlite {
         return w.sqlite_lookup(left, lookup, needle)?
     }
+    if w.dialect is .Mysql {
+        return w.mysql_lookup(left, lookup, needle)?
+    }
     let escaped = escape_like(needle)
     let pattern = match lookup {
         .Contains | .IContains => "%$escaped%",
@@ -201,6 +327,29 @@ priv fn Writer.text_lookup(
     w.text.push(if lookup is .IContains { " ILIKE " } else { " LIKE " })
     w.bind(.Text(pattern))
     w.text.push(" ESCAPE '\\')")
+}
+
+/// Appends a text lookup for MySQL.
+///
+/// Its default collations ignore case, so exact lookups compare bytes.
+priv fn Writer.mysql_lookup(
+    mut w: Writer,
+    left: Expr,
+    lookup: Lookup,
+    needle: str,
+) fails { sql.Error } {
+    let escaped = escape_like(needle)
+    let pattern = match lookup {
+        .Contains | .IContains => "%$escaped%",
+        .StartsWith => "$escaped%",
+        .EndsWith => "%$escaped",
+    }
+    let folded = lookup is .IContains
+    w.text.push(if folded { "(LOWER(" } else { "(CAST(" })
+    w.expr(left)?
+    w.text.push(if folded { ") LIKE LOWER(" } else { " AS BINARY) LIKE CAST(" })
+    w.bind(.Text(pattern))
+    w.text.push(if folded { "))" } else { " AS BINARY))" })
 }
 
 /// Appends a text lookup for SQLite.
@@ -260,29 +409,68 @@ priv fn Writer.row_count(mut w: Writer, count: u64) {
 
 /// Appends a whole `SELECT`.
 priv fn Writer.select(mut w: Writer, plan: Plan) fails { sql.Error } {
+    // A nested query has a scope of its own.
+    let scope = if plan.joins.is_empty() { "" } else { plan.table.clone() }
+    let outer = std.mem.replace(mut w.scope, scope)
     w.text.push(if plan.distinct { "SELECT DISTINCT " } else { "SELECT " })
-    if plan.columns.is_empty() {
-        w.text.push("*")
-    } else {
-        w.idents(plan.columns.view_of())
-    }
+    w.selected(plan)?
     w.text.push(" FROM ")
     w.ident(plan.table)
-    w.filters(plan.filters.view_of())?
-    for i in 0..plan.ordering.len() {
-        w.text.push(if i == 0 { " ORDER BY " } else { ", " })
-        w.expr(plan.ordering[i].expr)?
-        let down = plan.ordering[i].descending
-        w.text.push(if down { " DESC" } else { " ASC" })
+    for join in plan.joins {
+        let left = join.kind is .Left
+        w.text.push(if left { " LEFT JOIN " } else { " INNER JOIN " })
+        w.ident(join.table)
+        w.text.push(" ON ")
+        w.expr(join.on)?
     }
+    w.filters(plan.filters.view_of())?
+    if !plan.groups.is_empty() {
+        w.text.push(" GROUP BY ")
+        w.list(plan.groups.view_of())?
+    }
+    if !plan.having.is_empty() {
+        w.text.push(" HAVING ")
+        w.joined(plan.having.view_of(), " AND ", "")?
+    }
+    w.ordering(" ORDER BY ", plan.ordering.view_of())?
+    w.page(plan)
+    w.lock(plan)
+    w.scope = outer
+}
+
+/// Appends the selected columns and terms.
+priv fn Writer.selected(mut w: Writer, plan: Plan) fails { sql.Error } {
+    if plan.columns.is_empty() && plan.terms.is_empty() {
+        w.text.push("*")
+        return
+    }
+    for i in 0..plan.columns.len() {
+        if i > 0 { w.text.push(", ") }
+        w.column(plan.columns[i])
+    }
+    for i in 0..plan.terms.len() {
+        if i > 0 || !plan.columns.is_empty() { w.text.push(", ") }
+        w.expr(plan.terms[i].expr)?
+        if !plan.terms[i].name.is_empty() {
+            w.text.push(" AS ")
+            w.ident(plan.terms[i].name)
+        }
+    }
+}
+
+/// Appends `LIMIT` and `OFFSET`.
+priv fn Writer.page(mut w: Writer, plan: Plan) {
     match plan.limit {
         .Some(count) => {
             w.text.push(" LIMIT ")
             w.row_count(count)
         }
-        // SQLite has no `OFFSET` without a `LIMIT`.
+        // Neither SQLite nor MySQL has an `OFFSET` without a `LIMIT`.
         .None if plan.offset > 0 && w.dialect is .Sqlite => {
             w.text.push(" LIMIT -1")
+        }
+        .None if plan.offset > 0 && w.dialect is .Mysql => {
+            w.text.push(" LIMIT 18446744073709551615")
         }
         .None => {}
     }
@@ -290,6 +478,27 @@ priv fn Writer.select(mut w: Writer, plan: Plan) fails { sql.Error } {
         w.text.push(" OFFSET ")
         w.row_count(plan.offset)
     }
+}
+
+/// Appends the row lock.
+///
+/// SQLite has none: a transaction that writes locks the whole database.
+priv fn Writer.lock(mut w: Writer, plan: Plan) {
+    if plan.lock is .None || w.dialect is .Sqlite { return }
+    w.text.push(if plan.lock is .Update {
+        " FOR UPDATE"
+    } else {
+        " FOR SHARE"
+    })
+    if !plan.joins.is_empty() {
+        w.text.push(" OF ")
+        w.ident(plan.table)
+    }
+    w.text.push(match plan.contention {
+        .Wait => "",
+        .Fail => " NOWAIT",
+        .Skip => " SKIP LOCKED",
+    })
 }
 
 /// Compiles a `SELECT`.
@@ -307,6 +516,13 @@ pub fn compile_select(plan: Plan, dialect: sql.Dialect) -> Compiled
     w.finish()
 }
 
+/// Returns the plan without what cannot change its number of rows.
+priv fn counted_rows(plan: Plan) -> Plan {
+    let rows = plan.clone()
+    rows.lock = .None
+    rows
+}
+
 /// Compiles `SELECT COUNT(*)` over the rows of `plan`.
 ///
 /// Args:
@@ -319,24 +535,42 @@ pub fn compile_count(plan: Plan, dialect: sql.Dialect) -> Compiled
     fails { sql.Error } {
     let w = writer(dialect)
     if plan.is_flat() {
-        w.text.push("SELECT COUNT(*) AS \"count\" FROM ")
+        w.text.push("SELECT COUNT(*) AS ")
+        w.ident("count")
+        w.text.push(" FROM ")
         w.ident(plan.table)
         w.filters(plan.filters.view_of())?
     } else {
-        w.text.push("SELECT COUNT(*) AS \"count\" FROM (")
-        w.select(plan)?
-        w.text.push(") AS \"counted\"")
+        w.text.push("SELECT COUNT(*) AS ")
+        w.ident("count")
+        w.nested(" FROM (", counted_rows(plan))?
+        w.text.push(" AS ")
+        w.ident("counted")
     }
     w.finish()
 }
 
-/// Compiles an `INSERT` that returns the stored row.
+/// What an `INSERT` does about a row that already exists.
+@derive(Eq, Show)
+pub enum OnConflict {
+    /// Fails with a uniqueness error.
+    Fail,
+    /// Keeps the stored row.
+    Ignore,
+    /// Overwrites `update` in the row that has the same `key` columns.
+    ///
+    /// MySQL ignores `key` and uses every unique index.
+    Update { key: Vec<str>, update: Vec<str> },
+}
+
+/// Compiles an `INSERT` that returns the stored row where it can.
 ///
 /// Args:
 ///     table: Target table.
 ///     values: Columns and values to store.
-///     returning: Columns to read back.
-///     dialect: Target database; needs `RETURNING`.
+///     returning: Columns to read back. MySQL cannot return them, so its
+///         statement leaves them out.
+///     dialect: Target database.
 ///
 /// Returns:
 ///     The statement; fails when a value cannot be bound.
@@ -346,33 +580,105 @@ pub fn compile_insert(
     returning: [str],
     dialect: sql.Dialect,
 ) -> Compiled fails { sql.Error } {
-    if !dialect.caps().has_returning { fail sql.Error.Usage }
     let w = writer(dialect)
     w.text.push("INSERT INTO ")
     w.ident(table)
     if values.len() == 0 {
-        w.text.push(" DEFAULT VALUES")
+        w.text.push(if w.dialect is .Mysql {
+            " () VALUES ()"
+        } else {
+            " DEFAULT VALUES"
+        })
     } else {
-        w.text.push(" (")
-        for i in 0..values.len() {
-            if i > 0 { w.text.push(", ") }
-            w.ident(values[i].column)
-        }
-        w.text.push(") VALUES (")
-        for i in 0..values.len() {
-            if i > 0 { w.text.push(", ") }
-            w.expr(values[i].value)?
-        }
-        w.text.push(")")
+        w.insert_columns(values)
+        w.insert_row(values)?
     }
-    w.text.push(" RETURNING ")
-    w.idents(returning)
+    if dialect.caps().has_returning && returning.len() > 0 {
+        w.text.push(" RETURNING ")
+        w.idents(returning)
+    }
     w.finish()
+}
+
+/// Appends ` (columns) VALUES `.
+priv fn Writer.insert_columns(mut w: Writer, values: [Assignment]) {
+    w.text.push(" (")
+    for i in 0..values.len() {
+        if i > 0 { w.text.push(", ") }
+        w.ident(values[i].column)
+    }
+    w.text.push(") VALUES ")
+}
+
+/// Appends one parenthesized row of values.
+priv fn Writer.insert_row(mut w: Writer, values: [Assignment])
+    fails { sql.Error } {
+    w.text.push("(")
+    for i in 0..values.len() {
+        if i > 0 { w.text.push(", ") }
+        w.expr(values[i].value)?
+    }
+    w.text.push(")")
+}
+
+/// Compiles an `INSERT` of several rows.
+///
+/// Args:
+///     table: Target table.
+///     rows: At least one row; all with the same columns.
+///     conflict: What to do about rows that exist.
+///     dialect: Target database.
+///
+/// Returns:
+///     The statement; fails without rows or when a value cannot be bound.
+pub fn compile_bulk_insert(
+    table: str,
+    rows: [Vec<Assignment>],
+    conflict: OnConflict,
+    dialect: sql.Dialect,
+) -> Compiled fails { sql.Error } {
+    if rows.len() == 0 || rows[0].is_empty() { fail sql.Error.Usage }
+    let w = writer(dialect)
+    let ignores = conflict is .Ignore && dialect is .Mysql
+    w.text.push(if ignores { "INSERT IGNORE INTO " } else { "INSERT INTO " })
+    w.ident(table)
+    w.insert_columns(rows[0].view_of())
+    for i in 0..rows.len() {
+        if rows[i].len() != rows[0].len() { fail sql.Error.Usage }
+        if i > 0 { w.text.push(", ") }
+        w.insert_row(rows[i].view_of())?
+    }
+    w.conflict(conflict)
+    w.finish()
+}
+
+/// Appends the clause that handles existing rows.
+priv fn Writer.conflict(mut w: Writer, conflict: OnConflict) {
+    let mysql = w.dialect is .Mysql
+    match conflict {
+        .Fail => {}
+        .Ignore => if !mysql { w.text.push(" ON CONFLICT DO NOTHING") },
+        .Update { key, update } => {
+            if mysql {
+                w.text.push(" ON DUPLICATE KEY UPDATE ")
+            } else {
+                w.text.push(" ON CONFLICT (")
+                w.idents(key.view_of())
+                w.text.push(") DO UPDATE SET ")
+            }
+            for i in 0..update.len() {
+                if i > 0 { w.text.push(", ") }
+                w.ident(update[i])
+                w.text.push(" = ")
+                w.proposed(update[i])
+            }
+        }
+    }
 }
 
 /// Appends the rows an `UPDATE` or `DELETE` applies to.
 ///
-/// A plan with a limit, offset or `DISTINCT` becomes a primary-key
+/// A plan with a join, limit, offset or `DISTINCT` becomes a primary-key
 /// subquery, since neither statement can carry those clauses.
 priv fn Writer.target_rows(mut w: Writer, plan: Plan, key: str)
     fails { sql.Error } {
@@ -382,7 +688,14 @@ priv fn Writer.target_rows(mut w: Writer, plan: Plan, key: str)
     w.text.push(" IN (")
     let keys = plan.clone()
     keys.columns = [key.clone()]
+    keys.terms = []
+    keys.lock = .None
+    // MySQL refuses a limit, and the target table, in such a subquery
+    // unless another query surrounds it.
+    let wrapped = w.dialect is .Mysql
+    if wrapped { w.text.push("SELECT * FROM (") }
     w.select(keys)?
+    if wrapped { w.text.push(") AS `picked`") }
     w.text.push(")")
 }
 
@@ -433,56 +746,4 @@ pub fn compile_delete(plan: Plan, key: str, dialect: sql.Dialect) -> Compiled
     w.ident(plan.table)
     w.target_rows(plan, key)?
     w.finish()
-}
-
-/// Returns the SQL type of a column.
-priv fn kind_sql(kind: ColumnKind, dialect: sql.Dialect) -> str {
-    let sqlite = dialect is .Sqlite
-    match kind {
-        .Integer => if sqlite { "INTEGER" } else { "BIGINT" },
-        .Real => if sqlite { "REAL" } else { "DOUBLE PRECISION" },
-        .Boolean => if sqlite { "INTEGER" } else { "BOOLEAN" },
-        .Text => "TEXT",
-        .Bytes => if dialect is .Postgres { "BYTEA" } else { "BLOB" },
-    }
-}
-
-/// Renders `CREATE TABLE IF NOT EXISTS` for a model.
-///
-/// Args:
-///     dialect: Target database, SQLite or PostgreSQL.
-///
-/// Returns:
-///     The statement.
-pub fn create_table<M: Model>(dialect: sql.Dialect) -> str from {} {
-    let w = writer(dialect)
-    w.text.push("CREATE TABLE IF NOT EXISTS ")
-    w.ident(Model.table<M>())
-    w.text.push(" (")
-    let columns = Model.columns<M>()
-    for i in 0..columns.len() {
-        if i > 0 { w.text.push(", ") }
-        w.column(columns[i])
-    }
-    w.text.push(")")
-    w.finish().text
-}
-
-/// Appends one column definition.
-priv fn Writer.column(mut w: Writer, column: ColumnDef) {
-    w.ident(column.name)
-    let auto = column.flags & IS_AUTO != 0
-    if auto && w.dialect is .Postgres {
-        w.text.push(" BIGSERIAL")
-    } else {
-        w.text.push(" ")
-        w.text.push(kind_sql(column.kind, w.dialect))
-    }
-    if column.flags & IS_PRIMARY_KEY != 0 {
-        w.text.push(" PRIMARY KEY")
-        if auto && w.dialect is .Sqlite { w.text.push(" AUTOINCREMENT") }
-        return
-    }
-    if !column.nullable { w.text.push(" NOT NULL") }
-    if column.flags & IS_UNIQUE != 0 { w.text.push(" UNIQUE") }
 }

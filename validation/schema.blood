@@ -8,14 +8,47 @@ priv const REF_PREFIX: str = "#/components/schemas/"
 ///
 /// Each named model is defined once and referenced everywhere else, which
 /// also ends the recursion of self-referential models.
+///
+/// A model that is written under other names than it is read gets a second
+/// component, `NameOutput`; see [[SchemaRegistry.output_mode]].
 pub struct SchemaRegistry {
     priv names: Vec<str>,
     priv definitions: Vec<str>,
+    /// Full path of the type behind each name.
+    priv origins: Vec<str>,
+    /// Names claimed by two different types.
+    priv conflicts: Vec<str>,
+    priv output: bool,
 }
+
+/// Appended to the component name of a model's output.
+priv const OUTPUT_SUFFIX: str = "Output"
 
 /// Creates an empty registry.
 pub fn SchemaRegistry.new() -> SchemaRegistry {
-    SchemaRegistry { names: [], definitions: [] }
+    SchemaRegistry {
+        names: [],
+        definitions: [],
+        origins: [],
+        conflicts: [],
+        output: false,
+    }
+}
+
+/// Selects whether the next schemas describe output instead of input.
+pub fn SchemaRegistry.output_mode(mut registry: SchemaRegistry, on: bool) {
+    registry.output = on
+}
+
+/// Returns whether schemas describe output.
+pub fn SchemaRegistry.is_output(registry: SchemaRegistry) -> bool {
+    registry.output
+}
+
+/// Returns the names that two different types claim.
+pub fn SchemaRegistry.conflicts(registry: SchemaRegistry) -> [str]
+    from { registry } {
+    registry.conflicts.view_of()
 }
 
 /// Reserves `name` for a definition.
@@ -23,13 +56,27 @@ pub fn SchemaRegistry.new() -> SchemaRegistry {
 /// Args:
 ///     registry: The registry to update.
 ///     name: Component name.
+///     origin: Full path of the type that uses it.
 ///
 /// Returns:
-///     Whether the caller must define it; `false` when already known.
-pub fn SchemaRegistry.begin(mut registry: SchemaRegistry, name: str) -> bool {
-    if registry.names.contains(name) { return false }
+///     Whether the caller must define it; `false` when already known. A name
+///     that another type uses is reported by [[SchemaRegistry.conflicts]].
+pub fn SchemaRegistry.begin(
+    mut registry: SchemaRegistry,
+    name: str,
+    origin: str,
+) -> bool {
+    for i in 0..registry.names.len() {
+        if registry.names[i] != name { continue }
+        if registry.origins[i] != origin
+            && !registry.conflicts.contains(name) {
+            registry.conflicts.push(name.clone())
+        }
+        return false
+    }
     registry.names.push(name.clone())
     registry.definitions.push("{}")
+    registry.origins.push(origin.clone())
     true
 }
 
@@ -113,7 +160,11 @@ pub fn describe_field<T: Validate>(
 ) {
     let schema = Validate.schema<T>(mut registry)
     shape.properties.push(Property {
-        name: spec.input_name(),
+        name: if registry.is_output() {
+            spec.output_name()
+        } else {
+            spec.input_name()
+        },
         schema: annotate(schema, spec, doc),
         required: spec.required,
     })
@@ -124,6 +175,7 @@ pub fn describe_field<T: Validate>(
 /// Args:
 ///     registry: Receives the definition.
 ///     name: Component name.
+///     origin: Full path of the model.
 ///     config: The model's settings.
 ///     doc: The model's doc comment.
 ///
@@ -132,15 +184,21 @@ pub fn describe_field<T: Validate>(
 pub fn model_schema<T: Validate>(
     mut registry: SchemaRegistry,
     name: str,
+    origin: str,
     config: ModelConfig,
     doc: str,
 ) -> str from {} {
-    if registry.begin(name) {
+    let component = if registry.is_output() {
+        name.concat(OUTPUT_SUFFIX)
+    } else {
+        name.clone()
+    }
+    if registry.begin(component, "$origin ${registry.is_output()}") {
         let shape = ObjectShape.new()
         Validate.describe<T>(mut shape, mut registry)
-        registry.define(name, shape.to_json(config, doc))
+        registry.define(component, shape.to_json(config, doc))
     }
-    schema_ref(name)
+    schema_ref(component)
 }
 
 /// Returns the JSON Schema of an object with these properties.
@@ -183,21 +241,32 @@ pub fn ObjectShape.to_json(
     out
 }
 
+/// Returns the keywords that bound the size of a value of type `schema`.
+priv fn size_keywords(schema: str) -> (str, str) {
+    if schema.contains("\"type\":\"array\"") {
+        ("minItems", "maxItems")
+    } else if schema.contains("\"additionalProperties\":") {
+        ("minProperties", "maxProperties")
+    } else {
+        ("minLength", "maxLength")
+    }
+}
+
 /// Adds a field's constraints and description to its type's schema.
 priv fn annotate(schema: str, spec: FieldSpec, doc: str) -> str {
     let extra = ""
-    let is_list = schema.contains("\"type\":\"array\"")
+    let (least, most) = size_keywords(schema)
     if spec.has(HAS_MIN_LENGTH) {
         push_number(
             mut extra,
-            if is_list { "minItems" } else { "minLength" },
+            least,
             spec.min_length.to_i64(),
         )
     }
     if spec.has(HAS_MAX_LENGTH) {
         push_number(
             mut extra,
-            if is_list { "maxItems" } else { "maxLength" },
+            most,
             spec.max_length.to_i64(),
         )
     }
@@ -213,6 +282,11 @@ priv fn annotate(schema: str, spec: FieldSpec, doc: str) -> str {
         push_number(mut extra, "multipleOf", spec.multiple_of)
     }
     if spec.has(IS_EMAIL) { extra.push(",\"format\":\"email\"") }
+    if spec.has(IS_URL) { extra.push(",\"format\":\"uri\"") }
+    if spec.has(HAS_PATTERN) {
+        extra.push(",\"pattern\":")
+        extra.push(std.json.encode(spec.pattern))
+    }
     if !doc.is_empty() {
         extra.push(",\"description\":")
         extra.push(std.json.encode(doc))

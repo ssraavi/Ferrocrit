@@ -1,0 +1,168 @@
+/// Runs the checks on a database server.
+namespace tests.databases
+
+/// Drops what the checks create, so that each starts empty.
+priv fn reset() needs { ferro.orm.Backend } {
+    for table in ["posts", "authors", "stock", "things", "ferro_migrations"] {
+        let _ = (try ferro.orm.Backend.execute(
+            "DROP TABLE IF EXISTS $table",
+            [],
+        )).ok()
+    }
+}
+
+/// Runs one check on an empty database and reports it.
+///
+/// Returns:
+///     Whether it passed.
+priv fn report(name: str, result: Result<(), ferro.orm.Error>) -> bool
+    needs { std.sys.Stdio } {
+    match result {
+        .Ok(_) => std.sys.Stdio.eprintln("pass  $name"),
+        .Err(problem) => std.sys.Stdio.eprintln("FAIL  $name: $problem"),
+    }
+    result is .Ok(_)
+}
+
+/// Runs every check.
+///
+/// Returns:
+///     The number of checks that failed.
+priv fn run_checks() -> u8 needs { ferro.orm.Backend, std.sys.Stdio } {
+    let failed: u8 = 0
+    reset()
+    if !report("relations", try check_relations()) { failed += 1 }
+    reset()
+    if !report("reports", try check_reports()) { failed += 1 }
+    reset()
+    if !report("bulk", try check_bulk()) { failed += 1 }
+    reset()
+    if !report("upsert", try check_upsert()) { failed += 1 }
+    reset()
+    if !report("transactions", try plain(try_transactions())) { failed += 1 }
+    reset()
+    if !report("schema", try check_schema()) { failed += 1 }
+    reset()
+    failed
+}
+
+/// Turns a stored result into a failure.
+priv fn plain(result: Result<(), ferro.orm.Error>)
+    fails { ferro.orm.Error } {
+    result?
+}
+
+/// Runs the transaction checks; none of them may stop by itself.
+priv fn try_transactions() -> Result<(), ferro.orm.Error>
+    needs { ferro.orm.Backend } {
+    try {
+        check_transactions()?
+        Result<(), ferro.orm.Error>.Ok(())
+    } catch {
+        Stop {} => Result<(), ferro.orm.Error>.Err(.DoesNotExist),
+        problem => Result<(), ferro.orm.Error>.Err(problem),
+    }
+}
+
+/// Connects to PostgreSQL with a `postgres://` URL.
+priv fn check_postgres(url: str) -> u8
+    needs {
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.TlsRoots,
+    }
+    fails { sql.Error } {
+    let config = pg.Config.from_url(url) catch {
+        _ => fail sql.Error.Usage,
+    }
+    provide {
+        sql.pg.Open(sql.pg.PoolConfig.from_pg(config)),
+        ferro.orm.OverSql,
+    } { run_checks() }
+}
+
+/// Connects to MySQL with a `mysql://` URL.
+priv fn check_mysql(url: str) -> u8
+    needs {
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Stdio,
+    }
+    fails { sql.Error } {
+    provide { ferro.mysql.Open(mysql_config(url)?) } { run_checks() }
+}
+
+/// Connects to MongoDB with a `mongodb://` URL.
+priv fn check_mongo_server(text: str) -> u8
+    needs {
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Stdio,
+    }
+    fails { sql.Error } {
+    let url = std.url.parse(text) catch { _ => fail sql.Error.Usage }
+    let config = ferro.mongo.Config {
+        host: url.host.clone(),
+        port: url.port ?? 27017,
+        user: url.username().to_owned(),
+        password: url.password().to_owned(),
+        database: url.path.replace("/", ""),
+    }
+    provide { ferro.mongo.Open(config) } {
+        for name in ["authors", "posts", "ferro_counters"] {
+            let _ = (try ferro.mongo.Server.command([
+                ("drop", .Text(name.clone())),
+            ])).ok()
+        }
+        if report("mongodb", try check_mongo()) { 0 } else { 1 }
+    }
+}
+
+/// Reads `mysql://user:password@host:port/database`.
+///
+/// `?keys=yes` allows the server to send its public key.
+priv fn mysql_config(text: str) -> ferro.mysql.Config
+    fails { sql.Error } {
+    let url = std.url.parse(text) catch { _ => fail sql.Error.Usage }
+    ferro.mysql.Config {
+        host: url.host.clone(),
+        port: url.port ?? 3306,
+        user: url.username().to_owned(),
+        password: url.password().to_owned(),
+        database: url.path.replace("/", ""),
+        allow_key_retrieval: (url.query ?? "") == "keys=yes",
+    }
+}
+
+/// Runs the checks on the server at the URL given as argument.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: databases URL")
+            return 2
+        }
+        let result = if args[0].starts_with("mongodb:") {
+            try check_mongo_server(args[0])
+        } else if args[0].starts_with("mysql:") {
+            try check_mysql(args[0])
+        } else {
+            try check_postgres(args[0])
+        }
+        match result {
+            .Ok(failed) => failed,
+            .Err(problem) => {
+                std.sys.Stdio.eprintln("Cannot connect: $problem")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,171 @@
+/// Pagination of lists.
+namespace ferro.core
+
+/// Query parameters that select a page by number.
+@derive(ferro.validation.Validate, Copy, Eq, Show)
+pub struct PageQuery {
+    /// Number of the page, from 1.
+    @ferro.validation.Validate(ge: 1, le: 1000000)
+    pub page: u64 = 1,
+    /// Items per page.
+    @ferro.validation.Validate(ge: 1, le: 100)
+    pub size: u64 = 20,
+}
+
+/// Query parameters that continue after an item.
+///
+/// Unlike page numbers, it stays fast far into a long list, and items added
+/// meanwhile do not shift the others.
+@derive(ferro.validation.Validate, Eq, Show)
+pub struct CursorQuery {
+    /// The `next` of the page before; leave it out for the first page.
+    @ferro.validation.Validate(max_length: 200)
+    pub after: Option<str>,
+    /// Items per page.
+    @ferro.validation.Validate(ge: 1, le: 100)
+    pub size: u64 = 20,
+}
+
+/// One page of a list.
+@derive(Eq, Show)
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// Items on all pages.
+    pub total: u64,
+    pub page: u64,
+    pub size: u64,
+}
+
+/// One page of a list read with a cursor.
+@derive(Eq, Show)
+pub struct CursorPage<T> {
+    pub items: Vec<T>,
+    /// Pass it as `after` to read on; `.None` on the last page.
+    pub next: Option<str>,
+}
+
+/// Fetches a page and counts all items.
+///
+/// Args:
+///     set: The items; give it an ordering, or pages can overlap.
+///     query: The page to fetch.
+///
+/// Returns:
+///     The page; fails with [[ApiError]] like [[ApiError.from_orm]].
+pub fn paginate<M: ferro.orm.Model>(
+    set: ferro.orm.QuerySet<M>,
+    query: PageQuery,
+) -> Page<M> from {} needs { ferro.orm.Backend } fails { ApiError } {
+    let from = (query.page - 1) * query.size
+    try {
+        let total = set.count()?
+        let items: Vec<M> = if from >= total {
+            []
+        } else {
+            set.clone().offset(from).limit(query.size).all()?
+        }
+        Page<M> { items, total, page: query.page, size: query.size }
+    } catch {
+        problem => fail ApiError.from_orm(problem),
+    }
+}
+
+/// Fetches the items after a cursor, ordered by primary key.
+///
+/// Args:
+///     set: The items; its own ordering is not used.
+///     query: Where to continue.
+///
+/// Returns:
+///     The page; fails with 422 when `after` is not valid.
+pub fn paginate_after<M: ferro.orm.Model>(
+    set: ferro.orm.QuerySet<M>,
+    query: CursorQuery,
+) -> CursorPage<M> from {} needs { ferro.orm.Backend } fails { ApiError } {
+    let cursor = set.clone().cursor(query.size)
+    if query.after is .Some(token) {
+        cursor = cursor.resume(token) ?? fail ApiError.invalid(
+            "query",
+            "cursor_invalid",
+            "`after` is not a valid cursor",
+        )
+    }
+    let items = cursor.next() catch {
+        problem => fail ApiError.from_orm(problem),
+    }
+    CursorPage<M> { items, next: cursor.token() }
+}
+
+/// Reads a member of a page, reporting problems under its name.
+priv fn page_member<T: ferro.validation.Validate>(
+    input: std.json.Value,
+    mut ctx: ferro.validation.Context,
+    name: str,
+) -> Option<T> from {} {
+    ferro.validation.read_field<T>(
+        input,
+        mut ctx,
+        ferro.validation.FieldSpec { key: name.clone() },
+    )
+}
+
+impl<T: ferro.validation.Validate> ferro.validation.Validate for Page<T> {
+    fn read(input: std.json.Value, mut ctx: ferro.validation.Context)
+        -> Page<T> fails { ferro.validation.Invalid } {
+        let items = page_member<Vec<T>>(input, mut ctx, "items")
+        let total = page_member<u64>(input, mut ctx, "total")
+        let page = page_member<u64>(input, mut ctx, "page")
+        let size = page_member<u64>(input, mut ctx, "size")
+        Page<T> {
+            items: ferro.validation.take(move items)?,
+            total: ferro.validation.take(total)?,
+            page: ferro.validation.take(page)?,
+            size: ferro.validation.take(size)?,
+        }
+    }
+    fn write(value: Page<T>, mut out: str) {
+        out.push("{\"items\":")
+        ferro.validation.Validate.write<Vec<T>>(value.items, mut out)
+        out.push(",\"total\":${value.total},\"page\":${value.page}")
+        out.push(",\"size\":${value.size}}")
+    }
+    fn check(value: Page<T>, mut ctx: ferro.validation.Context) {}
+    fn schema(mut registry: ferro.validation.SchemaRegistry) -> str {
+        let items = ferro.validation.Validate.schema<Vec<T>>(mut registry)
+        let count = "{\"type\":\"integer\",\"minimum\":0}"
+        "{\"type\":\"object\",\"properties\":{\"items\":$items,\"total\":$count,\"page\":$count,\"size\":$count},\"required\":[\"items\",\"total\",\"page\",\"size\"]}"
+    }
+    fn describe(
+        mut shape: ferro.validation.ObjectShape,
+        mut registry: ferro.validation.SchemaRegistry,
+    ) {}
+}
+
+impl<T: ferro.validation.Validate> ferro.validation.Validate
+    for CursorPage<T> {
+    fn read(input: std.json.Value, mut ctx: ferro.validation.Context)
+        -> CursorPage<T> fails { ferro.validation.Invalid } {
+        let items = page_member<Vec<T>>(input, mut ctx, "items")
+        let next = page_member<Option<str>>(input, mut ctx, "next")
+        CursorPage<T> {
+            items: ferro.validation.take(move items)?,
+            next: ferro.validation.take(move next)?,
+        }
+    }
+    fn write(value: CursorPage<T>, mut out: str) {
+        out.push("{\"items\":")
+        ferro.validation.Validate.write<Vec<T>>(value.items, mut out)
+        out.push(",\"next\":")
+        ferro.validation.Validate.write<Option<str>>(value.next, mut out)
+        out.push("}")
+    }
+    fn check(value: CursorPage<T>, mut ctx: ferro.validation.Context) {}
+    fn schema(mut registry: ferro.validation.SchemaRegistry) -> str {
+        let items = ferro.validation.Validate.schema<Vec<T>>(mut registry)
+        "{\"type\":\"object\",\"properties\":{\"items\":$items,\"next\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}},\"required\":[\"items\",\"next\"]}"
+    }
+    fn describe(
+        mut shape: ferro.validation.ObjectShape,
+        mut registry: ferro.validation.SchemaRegistry,
+    ) {}
+}

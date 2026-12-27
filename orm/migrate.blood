@@ -1,0 +1,273 @@
+/// Versioned changes to the schema of a database.
+namespace ferro.orm
+
+/// One step from a schema to the next.
+///
+/// Each statement is separate, so that it runs the same way everywhere.
+@derive(Eq, Show)
+pub struct Migration {
+    /// Positive, and larger than the version before it.
+    pub version: i64,
+    pub name: str,
+    pub up: Vec<str>,
+    /// Statements that undo `up`; none when it cannot be undone.
+    pub down: Vec<str> = [],
+}
+
+/// Why migrations stopped.
+@derive(Copy, Eq, Show)
+pub enum MigrationError {
+    /// Versions are not positive and ascending, or a new one is older than
+    /// one that has already run.
+    Order { version: i64 },
+    /// The statements of a migration that has run were edited.
+    Changed { version: i64 },
+    /// A migration that has run is not in the list.
+    Unknown { version: i64 },
+    /// A migration has no `down`.
+    NotReversible { version: i64 },
+    Failed(Error),
+}
+
+/// A migration that has run.
+@derive(ferro.orm.Model, Eq, Show)
+@ferro.orm.Model(table: "ferro_migrations", ordering: "version")
+pub struct AppliedMigration {
+    @ferro.orm.Model(primary_key: true)
+    pub version: i64,
+    pub name: str,
+    /// Tells whether the statements were edited afterwards.
+    pub checksum: str,
+}
+
+/// Returns a digest of the statements of a migration.
+priv fn checksum_of(migration: Migration) -> str {
+    let text = std.text.join(migration.up, "\0")
+    "${std.hash.wyhash(text, 0)}"
+}
+
+/// Reads which migrations have run, creating their table first.
+pub fn applied_migrations() -> Vec<AppliedMigration> needs { Backend }
+    fails { MigrationError } {
+    try {
+        create_tables([table_def<AppliedMigration>()])?
+        objects<AppliedMigration>().all()?
+    } catch {
+        problem => fail MigrationError.Failed(problem),
+    }
+}
+
+/// Fails unless the list is in order and agrees with what has run.
+priv fn check_history(
+    migrations: Vec<Migration>,
+    applied: Vec<AppliedMigration>,
+) fails { MigrationError } {
+    let last: i64 = 0
+    for migration in migrations {
+        let version = migration.version
+        if version <= last { fail MigrationError.Order { version } }
+        last = version
+    }
+    for i in 0..applied.len() {
+        let version = applied[i].version
+        let at = find_version(migrations, version) ?? {
+            fail MigrationError.Unknown { version }
+        }
+        // Whatever has run must be the first part of the list.
+        if at != i {
+            fail MigrationError.Order { version: migrations[i].version }
+        }
+        if checksum_of(migrations[at]) != applied[i].checksum {
+            fail MigrationError.Changed { version }
+        }
+    }
+}
+
+/// Returns the position of a version.
+priv fn find_version(migrations: Vec<Migration>, version: i64)
+    -> Option<u64> {
+    for i in 0..migrations.len() {
+        if migrations[i].version == version { return .Some(i) }
+    }
+    .None
+}
+
+/// Runs the migrations that have not run yet.
+///
+/// Each runs in a transaction with the record of it. MySQL commits after
+/// every statement that changes the schema, so a failure there can leave
+/// part of a migration behind.
+///
+/// Args:
+///     migrations: Every migration of the application, oldest first.
+///
+/// Returns:
+///     The versions that ran; none when the schema was up to date.
+pub fn migrate(migrations: Vec<Migration>) -> Vec<i64> needs { Backend }
+    fails { MigrationError } {
+    let applied = applied_migrations()?
+    check_history(migrations, applied)?
+    let done: Vec<i64> = []
+    for i in applied.len()..migrations.len() {
+        step(migrations[i], true)?
+        done.push(migrations[i].version)
+    }
+    done
+}
+
+/// Undoes every migration newer than `version`, latest first.
+///
+/// Args:
+///     migrations: Every migration of the application, oldest first.
+///     version: The version to return to; 0 undoes everything.
+///
+/// Returns:
+///     The versions that were undone.
+pub fn revert(migrations: Vec<Migration>, version: i64) -> Vec<i64>
+    needs { Backend } fails { MigrationError } {
+    let applied = applied_migrations()?
+    check_history(migrations, applied)?
+    let done: Vec<i64> = []
+    applied.reverse()
+    for record in applied {
+        if record.version <= version { break }
+        let at = find_version(migrations, record.version) ?? break
+        if migrations[at].down.is_empty() {
+            fail MigrationError.NotReversible { version: record.version }
+        }
+        step(migrations[at], false)?
+        done.push(record.version)
+    }
+    done
+}
+
+/// Runs one migration forwards or backwards, in a transaction.
+priv fn step(migration: Migration, forwards: bool) needs { Backend }
+    fails { MigrationError } {
+    try {
+        atomic { tx =>
+            provide { InTx(tx) } { run_step(migration, forwards)? }
+        }?
+    } catch {
+        problem => fail MigrationError.Failed(problem),
+    }
+}
+
+/// Runs the statements of a migration and records the result.
+priv fn run_step(migration: Migration, forwards: bool) needs { Backend }
+    fails { Error } {
+    let statements = if forwards {
+        migration.up.clone()
+    } else {
+        migration.down.clone()
+    }
+    for statement in statements { run_ddl(statement)? }
+    let records = objects<AppliedMigration>()
+    if forwards {
+        let _ = records.create(AppliedMigration {
+            version: migration.version,
+            name: migration.name.clone(),
+            checksum: checksum_of(migration),
+        })?
+    } else {
+        let same = col("version").eq(migration.version)
+        let _ = records.filter(same).delete()?
+    }
+}
+
+/// Lists the columns that a table has now; none when it does not exist.
+pub fn existing_columns(table: str) -> Vec<str> needs { Backend }
+    fails { Error } {
+    let sqlite = Backend.dialect() is .Sqlite
+    let text = match Backend.dialect() {
+        .Sqlite => "PRAGMA table_info(${quoted(table, .Sqlite)})",
+        .Mysql => "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position",
+        _ => "SELECT column_name::text FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position",
+    }
+    let params: Vec<sql.Val> = []
+    if !sqlite { params.push(sql.Val.Text(table.clone())) }
+    let names: Vec<str> = []
+    try {
+        let cells = Backend.fetch(.Read, text, params.view_of())?
+        let width = cells.width()
+        while cells.has_next() {
+            // The pragma returns the position of a column before its name.
+            if sqlite { cells.skip(1) }
+            names.push(cells.next<str>()?)
+            cells.skip(width - (if sqlite { 2u64 } else { 1 }))
+        }
+    } catch {
+        problem => fail Error.Database(problem),
+    }
+    names
+}
+
+/// Writes the statements that bring the database up to the models.
+///
+/// It creates missing tables with their indexes, adds missing columns, and
+/// drops columns that no model has. A new column that cannot be `NULL`
+/// starts as zero or empty. Changed types and tables without a model are
+/// left alone. Review the result before you make it a [[Migration]].
+///
+/// Args:
+///     tables: Every table of the application, referred ones first.
+///
+/// Returns:
+///     The statements; none when nothing is missing.
+pub fn missing_changes(tables: Vec<TableDef>) -> Vec<str> needs { Backend }
+    fails { Error } {
+    let dialect = Backend.dialect()
+    let out: Vec<str> = []
+    for table in tables {
+        let existing = existing_columns(table.name)?
+        if existing.is_empty() {
+            out.append_move(table.statements(dialect))
+            continue
+        }
+        let name = quoted(table.name, dialect)
+        let known: Vec<str> = []
+        for column in table.columns {
+            known.push(column.name.clone())
+            if existing.contains(column.name) { continue }
+            out.append_move(add_column(table.name, column, dialect))
+        }
+        for column in existing {
+            if known.contains(column) { continue }
+            out.push("ALTER TABLE $name DROP COLUMN ${quoted(column, dialect)}")
+        }
+    }
+    out
+}
+
+/// Renders the statements that add one column.
+priv fn add_column(table: str, column: ColumnDef, dialect: sql.Dialect)
+    -> Vec<str> {
+    let target = quoted(table, dialect)
+    let name = quoted(column.name, dialect)
+    let text = "ALTER TABLE $target ADD COLUMN $name "
+    text.push(type_sql(column, dialect))
+    if !column.nullable {
+        let empty = match column.kind {
+            .Integer | .Real => "0",
+            .Boolean => if dialect is .Sqlite { "0" } else { "FALSE" },
+            .Text => "('')",
+            .Bytes => if dialect is .Postgres { "''" } else { "(X'')" },
+        }
+        text.push(" NOT NULL DEFAULT $empty")
+    }
+    // MySQL reads a foreign key only as a constraint of its own.
+    let link = reference_sql(column, dialect)
+    let inline = !(dialect is .Mysql)
+    if inline && !link.is_empty() { text.push(" $link") }
+    let out: Vec<str> = [text]
+    if !inline && !link.is_empty() {
+        out.push("ALTER TABLE $target ADD FOREIGN KEY ($name) $link")
+    }
+    if column.flags & IS_UNIQUE != 0 {
+        let index = quoted("${table}_${column.name}_unique", dialect)
+        out.push("CREATE UNIQUE INDEX $index ON $target ($name)")
+    } else if column.flags & IS_INDEXED != 0 {
+        out.push(index_sql(table, column.name, dialect))
+    }
+    out
+}

@@ -1,0 +1,134 @@
+/// Security schemes and the requirements of operations.
+namespace ferro.openapi
+
+/// Where a client puts an API key.
+@derive(Copy, Eq, Show)
+pub enum KeyPlace { Header, Query, Cookie }
+
+/// How clients prove who they are.
+@derive(Eq, Show)
+pub enum SecurityScheme {
+    /// `Authorization: Bearer <token>`. `format` is a hint, such as `"JWT"`.
+    Bearer { format: str },
+    /// `Authorization: Basic <credentials>`.
+    Basic,
+    /// A key under `name` in a header, the query string or a cookie.
+    ApiKey { place: KeyPlace, name: str },
+    /// OAuth 2 with a user name and password sent to `token_url`.
+    OAuthPassword { token_url: str, scopes: Vec<(str, str)> },
+    /// OAuth 2 with a redirect to `authorization_url`.
+    OAuthCode {
+        authorization_url: str,
+        token_url: str,
+        scopes: Vec<(str, str)>,
+    },
+    /// OpenID Connect, discovered at `url`.
+    OpenIdConnect { url: str },
+}
+
+/// One scheme that an operation accepts. Any one of them is enough.
+@derive(Eq, Show)
+pub struct Requirement {
+    /// Name given to [[Document.add_scheme]].
+    pub scheme: str,
+    /// OAuth scopes the client needs.
+    pub scopes: Vec<str> = [],
+}
+
+/// Writes a JSON object of text members, in order.
+priv fn text_object(members: Vec<(str, str)>) -> str {
+    let out = "{"
+    for i in 0..members.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(members[i].0))
+        out.push(":")
+        out.push(std.json.encode(members[i].1))
+    }
+    out.push("}")
+    out
+}
+
+/// Writes an OAuth flow object.
+priv fn oauth_json(flow: str, urls: str, scopes: Vec<(str, str)>) -> str {
+    let names = text_object(scopes)
+    "{\"type\":\"oauth2\",\"flows\":{\"$flow\":{$urls,\"scopes\":$names}}}"
+}
+
+/// Renders the scheme as an OpenAPI security scheme object.
+///
+/// Args:
+///     scheme: The scheme.
+///
+/// Returns:
+///     JSON text.
+pub fn SecurityScheme.to_json(scheme: SecurityScheme) -> str {
+    match scheme {
+        .Bearer { format } => {
+            let members: Vec<(str, str)> = [
+                ("type", "http"),
+                ("scheme", "bearer"),
+            ]
+            if !format.is_empty() {
+                members.push(("bearerFormat", format.clone()))
+            }
+            text_object(members)
+        }
+        .Basic => text_object([("type", "http"), ("scheme", "basic")]),
+        .ApiKey { place, name } => {
+            let location = match place {
+                .Header => "header",
+                .Query => "query",
+                .Cookie => "cookie",
+            }
+            text_object([
+                ("type", "apiKey"),
+                ("in", location),
+                ("name", name.clone()),
+            ])
+        }
+        .OAuthPassword { token_url, scopes } => {
+            let url = std.json.encode(token_url)
+            oauth_json("password", "\"tokenUrl\":$url", scopes)
+        }
+        .OAuthCode { authorization_url, token_url, scopes } => {
+            let start = std.json.encode(authorization_url)
+            let token = std.json.encode(token_url)
+            oauth_json(
+                "authorizationCode",
+                "\"authorizationUrl\":$start,\"tokenUrl\":$token",
+                scopes,
+            )
+        }
+        .OpenIdConnect { url } => text_object([
+            ("type", "openIdConnect"),
+            ("openIdConnectUrl", url.clone()),
+        ]),
+    }
+}
+
+/// Appends `"security":[...],` when an operation asks for credentials.
+priv fn push_security(mut out: str, requirements: Vec<Requirement>) {
+    if requirements.is_empty() { return }
+    out.push("\"security\":[")
+    for i in 0..requirements.len() {
+        if i > 0 { out.push(",") }
+        out.push("{")
+        out.push(std.json.encode(requirements[i].scheme))
+        out.push(":")
+        out.push(std.json.encode(requirements[i].scopes))
+        out.push("}")
+    }
+    out.push("],")
+}
+
+/// Appends `"securitySchemes":{...}`.
+priv fn push_schemes(mut out: str, schemes: Vec<(str, SecurityScheme)>) {
+    out.push("\"securitySchemes\":{")
+    for i in 0..schemes.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(schemes[i].0))
+        out.push(":")
+        out.push(schemes[i].1.to_json())
+    }
+    out.push("}")
+}

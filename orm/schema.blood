@@ -1,0 +1,216 @@
+/// Tables, columns and indexes as `CREATE` and `ALTER` statements.
+namespace ferro.orm
+
+/// What happens to a row when the row it refers to is deleted.
+@derive(Copy, Eq, Show)
+pub enum OnDelete {
+    /// The other row cannot be deleted.
+    Restrict,
+    /// This row is deleted too.
+    Cascade,
+    /// The column becomes `NULL`.
+    SetNull,
+}
+
+/// The column that a foreign key refers to.
+@derive(Eq, Show)
+pub struct Reference {
+    pub table: str,
+    pub column: str,
+    pub on_delete: OnDelete = OnDelete.Restrict,
+}
+
+/// A table as a model describes it.
+@derive(Eq, Show)
+pub struct TableDef {
+    pub name: str,
+    pub columns: Vec<ColumnDef>,
+}
+
+/// Longest text that MySQL can index in every row format.
+priv const MYSQL_KEY_LENGTH: u64 = 191
+
+/// Describes the table of a model.
+pub fn table_def<M: Model>() -> TableDef from {} {
+    TableDef { name: Model.table<M>(), columns: Model.columns<M>() }
+}
+
+/// Quotes an identifier; an embedded quote is doubled.
+priv fn quoted(name: str, dialect: sql.Dialect) -> str {
+    let mark = if dialect is .Mysql { "`" } else { "\"" }
+    let inner = name.replace(mark, "$mark$mark")
+    "$mark$inner$mark"
+}
+
+/// Returns the type to name in a `CAST`.
+priv fn cast_sql(kind: ColumnKind, dialect: sql.Dialect) -> str {
+    if dialect is .Mysql {
+        return match kind {
+            .Integer | .Boolean => "SIGNED",
+            .Real => "DOUBLE",
+            .Text => "CHAR",
+            .Bytes => "BINARY",
+        }
+    }
+    kind_sql(kind, dialect)
+}
+
+/// Returns the SQL type of a column.
+priv fn kind_sql(kind: ColumnKind, dialect: sql.Dialect) -> str {
+    let sqlite = dialect is .Sqlite
+    match kind {
+        .Integer => if sqlite { "INTEGER" } else { "BIGINT" },
+        .Real => match dialect {
+            .Sqlite => "REAL",
+            .Mysql => "DOUBLE",
+            _ => "DOUBLE PRECISION",
+        },
+        .Boolean => if sqlite { "INTEGER" } else { "BOOLEAN" },
+        .Text => if dialect is .Mysql { "LONGTEXT" } else { "TEXT" },
+        .Bytes => match dialect {
+            .Postgres => "BYTEA",
+            .Mysql => "LONGBLOB",
+            _ => "BLOB",
+        },
+    }
+}
+
+/// Returns the SQL type of one column.
+///
+/// MySQL cannot index text of any length, so its keys get a limit.
+priv fn type_sql(column: ColumnDef, dialect: sql.Dialect) -> str {
+    let keyed = IS_PRIMARY_KEY | IS_UNIQUE | IS_INDEXED
+    if column.flags & IS_AUTO != 0 && dialect is .Postgres {
+        return "BIGSERIAL"
+    }
+    let limited = column.max_length > 0
+        || column.flags & keyed != 0
+        || column.reference is .Some(_)
+    if dialect is .Mysql && column.kind is .Text && limited {
+        let length = if column.max_length > 0 {
+            column.max_length
+        } else {
+            MYSQL_KEY_LENGTH
+        }
+        return "VARCHAR($length)"
+    }
+    kind_sql(column.kind, dialect)
+}
+
+/// Renders one column definition, without its foreign key.
+priv fn column_sql(column: ColumnDef, dialect: sql.Dialect) -> str {
+    let out = quoted(column.name, dialect)
+    out.push(" ")
+    out.push(type_sql(column, dialect))
+    if column.flags & IS_PRIMARY_KEY != 0 {
+        if column.flags & IS_AUTO != 0 && dialect is .Mysql {
+            out.push(" AUTO_INCREMENT")
+        }
+        out.push(" PRIMARY KEY")
+        if column.flags & IS_AUTO != 0 && dialect is .Sqlite {
+            out.push(" AUTOINCREMENT")
+        }
+        return out
+    }
+    if !column.nullable { out.push(" NOT NULL") }
+    if column.flags & IS_UNIQUE != 0 { out.push(" UNIQUE") }
+    out
+}
+
+/// Renders the foreign key of a column, or nothing.
+priv fn reference_sql(column: ColumnDef, dialect: sql.Dialect) -> str {
+    let .Some(target) = column.reference else { return "" }
+    let table = quoted(target.table, dialect)
+    let key = quoted(target.column, dialect)
+    let action = match target.on_delete {
+        .Restrict => "",
+        .Cascade => " ON DELETE CASCADE",
+        .SetNull => " ON DELETE SET NULL",
+    }
+    "REFERENCES $table ($key)$action"
+}
+
+/// Renders `CREATE TABLE IF NOT EXISTS` for a table.
+///
+/// Args:
+///     table: The table.
+///     dialect: Target database.
+///
+/// Returns:
+///     The statement.
+pub fn TableDef.create_sql(table: TableDef, dialect: sql.Dialect) -> str {
+    let parts: Vec<str> = []
+    for column in table.columns { parts.push(column_sql(column, dialect)) }
+    for column in table.columns {
+        let target = reference_sql(column, dialect)
+        if target.is_empty() { continue }
+        let name = quoted(column.name, dialect)
+        parts.push("FOREIGN KEY ($name) $target")
+    }
+    let list = std.text.join(parts, ", ")
+    "CREATE TABLE IF NOT EXISTS ${quoted(table.name, dialect)} ($list)"
+}
+
+/// Returns the name of the index on a column.
+priv fn index_name(table: str, column: str) -> str {
+    "${table}_${column}_index"
+}
+
+/// Renders the `CREATE INDEX` of a column.
+priv fn index_sql(table: str, column: str, dialect: sql.Dialect) -> str {
+    let name = quoted(index_name(table, column), dialect)
+    let target = quoted(table, dialect)
+    // MySQL has no `IF NOT EXISTS` here.
+    let guard = if dialect is .Mysql { "" } else { "IF NOT EXISTS " }
+    "CREATE INDEX $guard$name ON $target (${quoted(column, dialect)})"
+}
+
+/// Renders the statements that create a table and its indexes.
+///
+/// Args:
+///     table: The table.
+///     dialect: Target database.
+///
+/// Returns:
+///     The statements, in the order to run them.
+pub fn TableDef.statements(table: TableDef, dialect: sql.Dialect)
+    -> Vec<str> {
+    let out: Vec<str> = [table.create_sql(dialect)]
+    for column in table.columns {
+        if column.flags & IS_INDEXED != 0 {
+            out.push(index_sql(table.name, column.name, dialect))
+        }
+    }
+    out
+}
+
+/// Renders `CREATE TABLE IF NOT EXISTS` for a model.
+///
+/// Args:
+///     dialect: Target database.
+///
+/// Returns:
+///     The statement, without the indexes. [[create_tables]] adds them.
+pub fn create_table<M: Model>(dialect: sql.Dialect) -> str from {} {
+    table_def<M>().create_sql(dialect)
+}
+
+/// Creates tables that do not exist yet, with their indexes.
+///
+/// Args:
+///     tables: The tables; one that is referred to before the ones that
+///         refer to it.
+pub fn create_tables(tables: Vec<TableDef>) needs { Backend }
+    fails { Error } {
+    let dialect = Backend.dialect()
+    for table in tables {
+        for statement in table.statements(dialect) { run_ddl(statement)? }
+    }
+}
+
+/// Runs one statement that changes the schema.
+priv fn run_ddl(text: str) needs { Backend } fails { Error } {
+    let _ = Backend.execute(text, []) catch {
+        problem => fail Error.Database(problem),
+    }
+}

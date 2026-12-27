@@ -1,7 +1,7 @@
 # ferro.core
 
-Routes, typed extraction, RFC 7807 errors, documentation routes and a
-multi-core server.
+Routes, typed extraction, RFC 7807 errors, middleware, live connections,
+documentation routes and a multi-core server.
 
 ```blood
 layer Todos: ferro.core.App needs { ferro.orm.Backend } {
@@ -36,8 +36,44 @@ layer Todos: ferro.core.App needs { ferro.orm.Backend } {
 | `json_body<T>(req)` | JSON body | 415, or 422 with every error |
 | `query<T>(req)` | Query string; repeated keys become a list | 422 |
 | `path<T>(req, index)` | Path parameter by position | 422 |
+| `form<T>(req)` | Fields of a URL-encoded or multipart form | 415 or 422 |
+| `read_form(req)` | Fields and uploaded files | 415 or 422 |
+| `bearer(req)`, `basic(req)` | `Authorization` header | 401 |
+| `api_key(req, header)` | A key in a header | 401 |
+| `cookie(req, name)` | A cookie | `.None` |
+
+The credentials are only read. Check them yourself, and compare secrets with
+`same_secret`.
 
 `text(status, body)` and `json(status, value)` build responses.
+`reply(status, value)` does too, for models with `output` names and for dates,
+UUIDs, decimals and pages.
+
+## Pages
+
+```blood
+let query = ferro.core.query<ferro.core.PageQuery>(req)?
+ferro.core.reply(200, ferro.core.paginate(todos, query)?)
+```
+
+`PageQuery` reads `page` and `size`, and `paginate` also counts all rows.
+`CursorQuery` and `paginate_after` continue after a key instead, which stays
+fast in long lists. Document them with `returns_json<Page<Todo>>(200)`.
+
+## Sessions
+
+```blood
+let session = ferro.core.load_session(req, config)?
+session.set("user", "42")
+ferro.core.save_session(ferro.core.text(200, "Hi"), session, config)?
+```
+
+A session lives in a signed cookie. Clients can read it but not change it. An
+empty session deletes the cookie. `SessionConfig.secret` needs at least 32
+bytes; keep it out of the source code.
+
+Cookies are `SameSite=Lax`, so other sites cannot send them with a `POST`.
+Never change data in a `GET` route.
 
 ## Errors
 
@@ -48,6 +84,89 @@ Fail with `ApiError.not_found`, `bad_request`, `invalid`, `unprocessable`,
 ## Documentation
 
 `/openapi.json`, `/docs` (Swagger UI) and `/redoc` are always served.
+
+| Call | Documents |
+|---|---|
+| `body<T>()`, `form<T>()`, `query<T>()`, `path<T>(name)` | Input |
+| `returns_json<T>(status)`, `returns_text(status)` | The usual answer |
+| `responds(status, text)`, `responds_json<T>(status, text)` | Further answers |
+| `example_body(name, json)`, `example_response(name, json)` | Examples |
+| `secured(scheme)` after `api.security(scheme, ..)` | Credentials |
+
+These calls only document. The handler does the reading and checking.
+
+## Middleware
+
+Provide layers after `Adapter`. The last one sees a request first.
+
+```blood
+provide {
+    Todos,
+    ferro.core.Adapter,
+    ferro.core.Compress(ferro.core.CompressOptions {}),
+    ferro.core.SecureHeaders(ferro.core.SecurityPolicy {}),
+} { ferro.core.serve(config)? }
+```
+
+| Layer | Effect |
+|---|---|
+| `Cors(options)` | Answers preflight requests and adds CORS headers |
+| `SecureHeaders(policy)` | `nosniff`, frame, referrer, CSP and HSTS headers |
+| `Compress(options)` | zstd or gzip for text of 1 KiB and more |
+| `RateLimit(options)` | 429 with `Retry-After` |
+| `StaticFiles(options)` | Files of a folder, with `ETag` and ranges |
+| `HealthChecks` | `/health/live` and `/health/ready`; needs `Readiness` |
+| `RequestIds` | `X-Request-Id` on every response |
+| `AccessLog` | Reports each request to a `RequestLog`, such as `RequestLog.Stderr` |
+
+Your own middleware is a layer too:
+
+```blood
+layer Stamp: http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        http.App.handle(mut req).with_header("X-Stamp", "1")
+    }
+    ..
+}
+```
+
+## Start, stop and jobs
+
+`App` has more functions that you may write: `on_start` runs before the server
+listens and can stop it with an error, and `on_stop` runs at the end.
+
+`Jobs.enqueue(name, payload)` returns at once, and `on_job` does the work on
+another thread. Provide `Jobs.Memory(capacity)` and use `serve_live`.
+
+## WebSockets and event streams
+
+```blood
+fn handle(mut req: http.Request, route: u32) -> http.Response
+    fails { ferro.core.ApiError } {
+    match route {
+        SOCKET => ferro.core.accept_socket(req, "lobby", [])?
+        _ => ferro.core.event_stream(["lobby"], [])
+    }
+}
+
+fn on_socket(mut socket: ferro.core.Socket, event: ferro.core.SocketEvent) {
+    match event {
+        .Opened => socket.subscribe(socket.state.clone())
+        .Text(text) => ferro.core.Topics.publish(
+            socket.state,
+            ferro.core.Event { data: text.clone() },
+        )
+        _ => {}
+    }
+}
+```
+
+Provide `Topics.Memory` and call `serve_live`. `Topics.publish` works from
+every handler and reaches the clients of all workers. Routes that accept live
+connections must not be `blocking()`.
+
+`accept_socket` refuses browser pages of other sites. List the ones you trust
+in its last argument.
 
 ## Serving
 
@@ -71,6 +190,16 @@ let create = api.route(.Post, "/todos", "create_todo").blocking()
 Its handler then runs on one of `blocking_threads` threads, 16 per worker by
 default. Writes that wait for each other this way share a commit. When 1,024
 requests are waiting or running, further ones are answered with 503.
+
+| Function | Serves |
+|---|---|
+| `serve(config)` | HTTP/1.1 |
+| `serve_tls(config, certificate)` | HTTP/1.1 over TLS 1.3 |
+| `serve_live(config, extras)` | Either, with live connections and jobs |
+| `serve_http2(config, certificate)` | HTTP/2, with TLS or behind a proxy |
+
+`Certificate.load(chain, key)` reads PEM files. HTTP/2 uses one thread per
+connection; see its [limits](../docs/STATUS.md#limits).
 
 ## Testing
 

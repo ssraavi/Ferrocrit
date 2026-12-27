@@ -1,0 +1,99 @@
+/// Reads a large result in batches.
+namespace ferro.orm
+
+/// A position in the rows of a query, in primary-key order.
+///
+/// Each batch is one query that continues after the last key. No connection
+/// is held in between, and rows added or removed meanwhile neither shift the
+/// others nor come back twice.
+pub struct Cursor<M> {
+    priv set: QuerySet<M>,
+    priv size: u64,
+    /// The last key that was read.
+    priv after: Option<sql.Val>,
+    priv finished: bool,
+}
+
+/// Starts reading in batches.
+///
+/// Args:
+///     set: The rows; its ordering, limit and offset are dropped.
+///     size: Most rows in a batch; at least 1.
+///
+/// Returns:
+///     A cursor before the first row.
+pub fn QuerySet.cursor<M: Model>(move set: QuerySet<M>, size: u64)
+    -> Cursor<M> {
+    set.plan.ordering = [field<M>(Model.key<M>()).asc()]
+    set.plan.offset = 0
+    set.plan.limit = .Some(std.num.max(size, 1))
+    Cursor<M> {
+        set,
+        size: std.num.max(size, 1),
+        after: .None,
+        finished: false,
+    }
+}
+
+/// Continues after the row that a [[Cursor.token]] names.
+///
+/// Args:
+///     cursor: A cursor of the same query.
+///     token: Text from [[Cursor.token]]; it may come from a client.
+///
+/// Returns:
+///     The moved cursor, or `.None` when the token is not valid.
+pub fn Cursor.resume<M>(move cursor: Cursor<M>, token: str)
+    -> Option<Cursor<M>> {
+    if token.len() < 1 { return .None }
+    let body: view str = token[1..]
+    cursor.after = if token.starts_with("i") {
+        .Some(sql.Val.Int(std.num.parse_i64(body) ?? return .None))
+    } else if token.starts_with("t") {
+        .Some(sql.Val.Text(body.to_owned()))
+    } else {
+        return .None
+    }
+    .Some(cursor)
+}
+
+/// Reads the next rows.
+///
+/// Args:
+///     cursor: Moves past the rows that are returned.
+///
+/// Returns:
+///     The rows; none after the last one.
+pub fn Cursor.next<M: Model>(mut cursor: Cursor<M>) -> Vec<M> from {}
+    needs { Backend } fails { Error } {
+    if cursor.finished { return [] }
+    let set = cursor.set.clone()
+    if cursor.after is .Some(key) {
+        set = set.filter(Expr.binary(
+            field<M>(Model.key<M>()),
+            .Gt,
+            .Value(key.clone()),
+        ))
+    }
+    let rows = set.all()?
+    cursor.finished = rows.len() < cursor.size
+    if rows.len() > 0 {
+        if Model.key_of<M>(rows[rows.len() - 1]) is .Value(key) {
+            cursor.after = .Some(key)
+        }
+    }
+    rows
+}
+
+/// Returns text that names the last row read, for [[Cursor.resume]].
+///
+/// Returns:
+///     The token; `.None` before the first row and after the last one.
+pub fn Cursor.token<M>(cursor: Cursor<M>) -> Option<str> {
+    if cursor.finished { return .None }
+    match cursor.after {
+        .Some(.Int(number)) => .Some("i$number"),
+        .Some(.Text(text)) => .Some("t$text"),
+        _ => .None,
+    }
+}

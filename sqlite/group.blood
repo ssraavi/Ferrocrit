@@ -22,6 +22,10 @@ priv enum Reply {
 
 /// A statement waiting for the leader.
 priv struct Job {
+    /// Finds it again when it stops waiting.
+    priv ticket: u64,
+    /// Whether it only waits to lead, and has no statement to share.
+    priv solo: bool,
     priv text: str,
     priv params: Vec<sql.Val>,
     priv reply: std.sync.Sink<Reply>,
@@ -31,6 +35,8 @@ priv struct Job {
 priv struct Queue {
     /// Whether a writer leads. Others have to queue.
     priv led: bool,
+    /// The last ticket given out.
+    priv tickets: u64,
     priv jobs: Vec<Job>,
 }
 
@@ -45,7 +51,11 @@ priv enum GroupEnd {
 
 /// Creates a queue that nobody leads.
 priv fn new_queue() -> std.sync.Mutex<Queue> {
-    std.sync.Mutex.new(Queue { led: false, jobs: Vec.new_linear<Job>() })
+    std.sync.Mutex.new(Queue {
+        led: false,
+        tickets: 0,
+        jobs: Vec.new_linear<Job>(),
+    })
 }
 
 /// Tells whether a statement may share a transaction with others.
@@ -65,52 +75,135 @@ priv fn can_share(text: str) -> bool {
 priv fn write(store: Store, text: str, params: [sql.Val]) -> Written
     needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     if !can_share(text) { return write_alone(store, text, params)? }
-    match move join_queue(store, text, params) {
-        .None => lead(store, text, params)?,
-        .Some(inbox) => {
-            let reply = try std.sync.Channel.recv(inbox)
-            std.sync.Channel.release(move inbox)
-            match move reply {
-                .Ok(.Done(result)) => result?,
-                .Ok(.Lead) => lead(store, text, params)?,
-                .Err(_) => fail sql.Error.Connection,
-            }
-        }
+    match move join_queue(store, false, text, params)? {
+        .Done(result) => result?,
+        .Lead => lead(store, text, params)?,
     }
 }
 
-/// Queues a statement, or makes the caller the leader when there is none.
+/// Waits until the caller is the only writer.
+///
+/// End it with [[hand_over]].
+priv fn take_turn(store: Store) fails { sql.Error } {
+    let _ = join_queue(store, true, "", [])?
+}
+
+/// A place in the queue: where the reply arrives, and its ticket.
+priv struct Place {
+    priv inbox: std.sync.Channel<Reply>,
+    priv ticket: u64,
+}
+
+/// Queues a statement and waits, or makes the caller the leader at once.
+///
+/// Args:
+///     store: The database.
+///     solo: Whether to wait for the lead without sharing a statement.
+///     text: The SQL.
+///     params: Values for its placeholders.
 ///
 /// Returns:
-///     Where the reply arrives; `.None` for the leader.
-priv fn join_queue(store: Store, text: str, params: [sql.Val])
-    -> Option<std.sync.Channel<Reply>> {
-    store.queue.with { mut queue =>
+///     The result of the statement, or the lead; fails with `Busy` when
+///     others keep the writer for longer than the store's timeout.
+priv fn join_queue(store: Store, solo: bool, text: str, params: [sql.Val])
+    -> Reply fails { sql.Error } {
+    let place = store.queue.with { mut queue =>
         if !queue.led {
             queue.led = true
-            return .None
+            return Option<Place>.None
         }
         let inbox = std.sync.Channel.new<Reply>(1)
+        queue.tickets += 1
         queue.jobs.push_linear(Job {
+            ticket: queue.tickets,
+            solo,
             text: text.clone(),
             params: params.to_vec(),
             reply: std.sync.Channel.sink(inbox),
         })
-        .Some(move inbox)
+        .Some(Place { inbox: move inbox, ticket: queue.tickets })
     }
+    match move place {
+        .Some(waiting) => wait_for(store, move waiting)?,
+        .None => .Lead,
+    }
+}
+
+/// Waits for the reply to a queued job.
+priv fn wait_for(store: Store, move place: Place) -> Reply
+    fails { sql.Error } {
+    let Place { inbox, ticket } = move place
+    let patience = std.num.max(store.options.busy_ms, 1).to_u64() * 1_000_000
+    let early = std.sync.Channel.recv_timeout(inbox, patience)
+    // Once a leader has taken the job, its reply is certain to come.
+    let gave_up = early is .Err(_) && leave_queue(store, ticket)
+    let reply = match move early {
+        .Ok(answered) => Option<Reply>.Some(move answered),
+        .Err(_) if gave_up => Option<Reply>.None,
+        .Err(_) => (try std.sync.Channel.recv(inbox)).ok(),
+    }
+    std.sync.Channel.release(move inbox)
+    match move reply {
+        .Some(answered) => answered,
+        .None => fail sql.Error.Busy,
+    }
+}
+
+/// Takes a job out of the queue.
+///
+/// Returns:
+///     Whether it was still there.
+priv fn leave_queue(store: Store, ticket: u64) -> bool {
+    let found = store.queue.with { mut queue =>
+        let place: Option<u64> = .None
+        for i in 0..queue.jobs.len_linear() {
+            if queue.jobs[i].ticket == ticket { place = .Some(i) }
+        }
+        match place {
+            .Some(i) => (try queue.jobs.remove(i)).ok(),
+            .None => Option<Job>.None,
+        }
+    }
+    match move found {
+        .Some(job) => {
+            drop_job(move job)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Releases a job without a reply.
+priv fn drop_job(move job: Job) {
+    let Job { reply, .. } = move job
+    std.sync.Sink.release(move reply)
 }
 
 /// Runs the caller's statement with every waiting one, then hands over.
 priv fn lead(store: Store, text: str, params: [sql.Val]) -> Written
     needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
-    let jobs = store.queue.with { mut queue =>
-        std.mem.replace(mut queue.jobs, Vec.new_linear<Job>())
-    }
+    let jobs = store.queue.with { mut queue => take_shared(mut queue) }
     let result = store.writer.with { mut slot =>
         run_all(store, mut slot, text, params, move jobs)
     }
     hand_over(store)
     result?
+}
+
+/// Takes the waiting statements, up to the first job that wants to lead.
+priv fn take_shared(mut queue: Queue) -> Vec<Job> {
+    let taken = Vec.new_linear<Job>()
+    let waiting = std.mem.replace(mut queue.jobs, Vec.new_linear<Job>())
+    let shared = true
+    for job in move waiting {
+        if job.solo { shared = false }
+        if shared {
+            taken.push_linear(move job)
+        } else {
+            queue.jobs.push_linear(move job)
+        }
+    }
+    taken
 }
 
 /// Makes the writer that waited longest the leader, if any waits.

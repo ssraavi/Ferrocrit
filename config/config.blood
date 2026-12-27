@@ -1,0 +1,104 @@
+/// Typed settings from `ferrocrit.toml`, `.env` and the environment.
+///
+/// The parsing and the error messages come from `pkg/config`.
+namespace ferro.config
+
+/// Where settings come from. Later sources win: the TOML file, the `.env`
+/// file, then the environment.
+pub struct Sources {
+    /// TOML file; it may be missing.
+    pub toml: str = "ferrocrit.toml",
+    /// File with `NAME=value` lines; it may be missing.
+    pub dotenv: str = ".env",
+    /// Environment variables to read, such as `"DATABASE_URL"`. Other
+    /// variables are left alone, even when a setting has their name.
+    pub env: Vec<str> = [],
+}
+
+/// Reads settings into a struct.
+///
+/// The struct needs `@derive(config.Config)`. A field without a default is
+/// required, and `@config.Config(key: "database.url", env: "DATABASE_URL")`
+/// names its places.
+///
+/// Args:
+///     sources: Where to look.
+///
+/// Returns:
+///     The settings; fails with every missing or wrong value at once. The
+///     error never contains a value, so it is safe to print.
+pub fn load<C: config.Config>(sources: Sources) -> C from {}
+    needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+    let loader = config.Loader.new()
+    if !sources.toml.is_empty() {
+        loader = loader.with_toml_file(sources.toml, true)
+    }
+    if !sources.dotenv.is_empty() {
+        loader = loader.with_dotenv_file(sources.dotenv, true)
+    }
+    loader.with_env_keys(sources.env).decode<C>()?
+}
+
+/// Names of the environment variables that [[ServerSettings]] reads.
+pub fn server_env() -> Vec<str> {
+    ["FERRO_HOST", "FERRO_PORT", "FERRO_WORKERS", "FERRO_THREADS"]
+}
+
+/// The settings that every server has.
+@derive(config.Config)
+pub struct ServerSettings {
+    /// IPv4 address to listen on; `0.0.0.0` for every network.
+    @config.Config(key: "server.host", env: "FERRO_HOST")
+    pub host: str = "127.0.0.1",
+    @config.Config(key: "server.port", env: "FERRO_PORT")
+    pub port: u16 = 8000,
+    /// Workers; 0 starts one per core.
+    @config.Config(key: "server.workers", env: "FERRO_WORKERS")
+    pub workers: u64 = 0,
+    /// Threads for blocking routes, per worker.
+    @config.Config(key: "server.threads", env: "FERRO_THREADS")
+    pub threads: u64 = 16,
+}
+
+/// Turns settings into what `ferro.core.serve` takes.
+///
+/// Args:
+///     settings: The settings.
+///
+/// Returns:
+///     The configuration; `.None` when the host is not an IPv4 address.
+pub fn ServerSettings.serve_config(settings: ServerSettings)
+    -> Option<ferro.core.ServeConfig> {
+    let ip = std.sys.Ipv4Addr.parse(settings.host) ?? return .None
+    .Some(ferro.core.ServeConfig {
+        addr: ip.bits(),
+        port: settings.port,
+        workers: settings.workers,
+        blocking_threads: settings.threads,
+    })
+}
+
+/// Settings of an application, for the tests.
+@derive(config.Config)
+priv struct Example {
+    @config.Config(key: "database.url", env: "DATABASE_URL")
+    url: std.Redacted<str>,
+    @config.Config(key: "debug")
+    debug: bool = false,
+}
+
+test "missing files leave the defaults" {
+    provide { std.sys.Host } {
+        provide { std.sys.Fs.Empty } {
+            let settings = load<ServerSettings>(Sources {})?
+            assert settings.serve_config() is .Some(_)
+            assert settings.port == 8000
+            assert (try load<Example>(Sources {})) is .Err(_)
+        }
+    }
+}
+
+test "hosts are checked" {
+    let settings = ServerSettings { host: "example.com" }
+    assert settings.serve_config() is .None
+}

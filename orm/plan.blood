@@ -1,7 +1,40 @@
 /// A `SELECT`, described independently of the database that runs it.
 namespace ferro.orm
 
-/// The parts of a query on one table.
+/// Whether a join keeps rows without a match.
+@derive(Copy, Eq, Show)
+pub enum JoinKind { Inner, Left }
+
+/// Another table that a query reads.
+@derive(Eq, Show)
+pub struct Join {
+    pub kind: JoinKind,
+    pub table: str,
+    pub on: Expr,
+}
+
+/// What a query locks until its transaction ends.
+@derive(Copy, Eq, Show)
+pub enum Lock {
+    None,
+    /// Others can neither change nor lock the rows.
+    Update,
+    /// Others can lock the rows too, but not change them.
+    Share,
+}
+
+/// What to do about rows that somebody else has locked.
+@derive(Copy, Eq, Show)
+pub enum Contention {
+    /// Wait until they are free.
+    Wait,
+    /// Fail at once.
+    Fail,
+    /// Leave them out.
+    Skip,
+}
+
+/// The parts of a query.
 @derive(Eq, Show)
 pub struct Plan {
     pub table: str,
@@ -13,6 +46,14 @@ pub struct Plan {
     pub limit: Option<u64> = .None,
     pub offset: u64 = 0,
     pub distinct: bool = false,
+    pub joins: Vec<Join> = [],
+    /// Selected expressions, after the columns.
+    pub terms: Vec<Term> = [],
+    pub groups: Vec<Expr> = [],
+    /// Conditions on groups that must all hold.
+    pub having: Vec<Expr> = [],
+    pub lock: Lock = Lock.None,
+    pub contention: Contention = Contention.Wait,
 }
 
 /// Selects every row of `table`.
@@ -46,7 +87,12 @@ pub fn Plan.offset(move plan: Plan, count: u64) -> Plan {
 ///
 /// `UPDATE` and `DELETE` cannot carry the other clauses.
 pub fn Plan.is_flat(plan: Plan) -> bool {
-    plan.limit is .None && plan.offset == 0 && !plan.distinct
+    plan.limit is .None
+        && plan.offset == 0
+        && !plan.distinct
+        && plan.joins.is_empty()
+        && plan.terms.is_empty()
+        && plan.groups.is_empty()
 }
 
 /// Returns whether a filter pins the column `key` to one value.

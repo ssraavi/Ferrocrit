@@ -1,0 +1,62 @@
+/// Connections kept for reuse, with a limit on how many are open.
+namespace ferro.wire
+
+/// A pool of connections of type `C`.
+pub struct Pool<C> {
+    priv idle: std.sync.Mutex<Vec<C>>,
+    priv permits: std.sync.Semaphore,
+    priv patience_ms: u64,
+}
+
+/// Creates an empty pool.
+///
+/// Args:
+///     size: Most connections in use at once; at least 1.
+///     patience_ms: Longest wait for one when all are in use.
+///
+/// Returns:
+///     The pool. It opens nothing by itself.
+pub fn Pool.new<C: ?Discard + std.Portable + std.Storable>(
+    size: u64,
+    patience_ms: u64,
+) -> Pool<C> {
+    Pool<C> {
+        idle: std.sync.Mutex.new(Vec.new_linear<C>()),
+        permits: std.sync.Semaphore.new(std.num.max(size, 1)),
+        patience_ms,
+    }
+}
+
+/// Reserves the right to use a connection; return it with [[Pool.leave]].
+///
+/// Returns:
+///     An idle connection, or `.None` when the caller has to open one. Fails
+///     with `Timeout` when all stay in use.
+pub fn Pool.enter<C: ?Discard + std.Portable + std.Storable>(
+    pool: Pool<C>,
+) -> Option<C> fails { Error } {
+    let limit = std.time.millis(pool.patience_ms.to_i64())
+    if !pool.permits.acquire_timeout(1, limit) { fail Error.Timeout }
+    pool.idle.with { mut idle => (try idle.pop_linear()).ok() }
+}
+
+/// Keeps a connection for the next caller.
+pub fn Pool.keep<C: ?Discard + std.Portable + std.Storable>(
+    pool: Pool<C>,
+    move used: C,
+) {
+    pool.idle.with { mut idle => idle.push_linear(move used) }
+}
+
+/// Gives up the right that [[Pool.enter]] reserved.
+pub fn Pool.leave<C: ?Discard + std.Portable + std.Storable>(pool: Pool<C>) {
+    pool.permits.release(1)
+}
+
+/// Ends the pool and hands out its idle connections, to be closed.
+pub fn Pool.into_idle<C: ?Discard + std.Portable + std.Storable>(
+    move pool: Pool<C>,
+) -> Vec<C> {
+    let Pool { idle, .. } = move pool
+    std.sync.Mutex.into_inner(move idle)
+}

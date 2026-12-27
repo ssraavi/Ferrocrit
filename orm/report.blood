@@ -1,0 +1,136 @@
+/// Queries that return computed columns instead of models.
+namespace ferro.orm
+
+/// A query for computed columns; see [[QuerySet.select]].
+@derive(Eq, Show)
+pub struct Report {
+    priv plan: Plan,
+}
+
+/// Selects expressions from the matching rows.
+///
+/// When a term aggregates, the rows are grouped by the terms that do not:
+///
+///     posts.select([
+///         ferro.orm.col("author_id").named(""),
+///         ferro.orm.count_rows().named("posts"),
+///     ]).rows<(i64, i64)>()?
+///
+/// Args:
+///     set: The rows; its ordering is dropped.
+///     terms: What to select; at least one.
+///
+/// Returns:
+///     The report.
+pub fn QuerySet.select<M>(move set: QuerySet<M>, move terms: Vec<Term>)
+    -> Report {
+    let grouped = false
+    for term in terms { if term.expr.has_aggregate() { grouped = true } }
+    if grouped {
+        for term in terms {
+            if term.expr.has_aggregate() || term.expr is .Over { .. } {
+                continue
+            }
+            set.plan.groups.push(term.expr.clone())
+        }
+    }
+    set.plan.columns = []
+    set.plan.ordering = []
+    set.plan.terms = terms
+    Report { plan: set.plan }
+}
+
+/// Keeps groups that match; write the aggregate again, not its name.
+pub fn Report.having(move report: Report, move predicate: Expr) -> Report {
+    report.plan.having.push(move predicate)
+    report
+}
+
+/// Replaces the ordering; [[alias]] names a selected term.
+pub fn Report.order_by(move report: Report, move terms: Vec<Order>)
+    -> Report {
+    report.plan.ordering = terms
+    report
+}
+
+/// Returns at most `count` rows.
+pub fn Report.limit(move report: Report, count: u64) -> Report {
+    report.plan.limit = .Some(count)
+    report
+}
+
+/// Skips the first `count` rows.
+pub fn Report.offset(move report: Report, count: u64) -> Report {
+    report.plan.offset = count
+    report
+}
+
+/// Borrows the query built so far.
+pub fn Report.plan(report: Report) -> view Plan from { report } {
+    report.plan
+}
+
+/// Fetches the result without decoding it.
+pub fn Report.cells(report: Report) -> Cells needs { Backend }
+    fails { Error } {
+    if report.plan.terms.is_empty() {
+        fail Error.Database(sql.Error.Usage)
+    }
+    fetch_plan(report.plan) catch { problem => fail Error.Database(problem) }
+}
+
+/// Fetches every row as a tuple of its columns.
+pub fn Report.rows<T: Columns>(report: Report) -> Vec<T> from {}
+    needs { Backend } fails { Error } {
+    let cells = report.cells()?
+    let rows: Vec<T> = Vec.with_capacity(cells.row_count())
+    while cells.has_next() {
+        rows.push(Columns.read<T>(mut cells) catch {
+            problem => fail Error.Database(problem),
+        })
+    }
+    rows
+}
+
+/// Fetches the only value of a report with one column and one row.
+pub fn Report.value<T: ColumnType>(report: Report) -> T from {}
+    needs { Backend } fails { Error } {
+    let cells = report.cells()?
+    if !cells.has_next() { fail Error.DoesNotExist }
+    if cells.row_count() > 1 { fail Error.MultipleObjectsReturned }
+    cells.next<T>() catch { problem => fail Error.Database(problem) }
+}
+
+/// Columns that are read together as one row.
+pub trait Columns {
+    /// Takes the cells of the next row.
+    fn read(mut cells: Cells) -> Self from {} fails { sql.Error }
+}
+
+impl<A: ColumnType, B: ColumnType> Columns for (A, B) {
+    fn read(mut cells: Cells) -> (A, B) fails { sql.Error } {
+        let a = cells.next<A>()?
+        let b = cells.next<B>()?
+        (move a, move b)
+    }
+}
+
+impl<A: ColumnType, B: ColumnType, C: ColumnType> Columns for (A, B, C) {
+    fn read(mut cells: Cells) -> (A, B, C) fails { sql.Error } {
+        let a = cells.next<A>()?
+        let b = cells.next<B>()?
+        let c = cells.next<C>()?
+        (move a, move b, move c)
+    }
+}
+
+impl<A: ColumnType, B: ColumnType, C: ColumnType, D: ColumnType> Columns
+    for (A, B, C, D) {
+    fn read(mut cells: Cells) -> (A, B, C, D) fails { sql.Error } {
+        let a = cells.next<A>()?
+        let b = cells.next<B>()?
+        let c = cells.next<C>()?
+        let d = cells.next<D>()?
+        (move a, move b, move c, move d)
+    }
+}

@@ -31,3 +31,92 @@ test "a document without routes is valid json" {
     let text = Document.new(Info { title: "T" }).to_json()?
     assert std.json.Value.parse(text)?.is_object()
 }
+
+/// Returns a document with one bearer scheme.
+priv fn secured() -> Document {
+    let document = Document.new(Info { title: "T" })
+    document.add_scheme("token", .Bearer { format: "JWT" })
+    document
+}
+
+test "security schemes are listed and required by name" {
+    let document = secured()
+    document.add_scheme("key", .ApiKey { place: .Header, name: "X-Key" })
+    document.add_scheme("login", .OAuthPassword {
+        token_url: "/token",
+        scopes: [("read", "Read")],
+    })
+    let op = operation("get", "/me", "me")
+    op.security.push(Requirement { scheme: "token" })
+    op.security.push(Requirement { scheme: "login", scopes: ["read"] })
+    document.add(op)
+    let text = document.to_json()?
+    assert std.json.Value.parse(text)?.is_object()
+    assert text.contains(r#""security":[{"token":[]},{"login":["read"]}]"#)
+    assert text.contains(
+        r#""token":{"type":"http","scheme":"bearer","bearerFormat":"JWT"}"#,
+    )
+    assert text.contains(
+        r#""key":{"type":"apiKey","in":"header","name":"X-Key"}"#,
+    )
+    assert text.contains(r#""tokenUrl":"/token","scopes":{"read":"Read"}"#)
+}
+
+test "an unknown or repeated security scheme is refused" {
+    let unknown = secured()
+    let op = operation("get", "/me", "me")
+    op.security.push(Requirement { scheme: "nope" })
+    unknown.add(op)
+    assert (try unknown.to_json()) is .Err(.UnknownScheme { .. })
+    let twice = secured()
+    twice.add_scheme("token", .Basic)
+    assert (try twice.to_json()) is .Err(.DuplicateScheme { .. })
+}
+
+test "operations document several responses with examples" {
+    let document = secured()
+    let op = operation("get", "/a", "a")
+    op.response = .Some(Content {
+        media_type: "application/json",
+        schema: "{}",
+        examples: [Example { name: "one", summary: "First", value: "[1]" }],
+    })
+    op.responses.push(ResponseDoc { status: 404, description: "Missing" })
+    op.responses.push(ResponseDoc {
+        status: 202,
+        description: "Later",
+        content: .Some(Content { media_type: "text/plain", schema: "{}" }),
+    })
+    document.add(op)
+    let text = document.to_json()?
+    assert std.json.Value.parse(text)?.is_object()
+    assert text.contains(
+        r#""examples":{"one":{"summary":"First","value":[1]}}"#,
+    )
+    assert text.contains(r#""404":{"description":"Missing"}"#)
+    assert text.contains(r#""202":{"description":"Later","content""#)
+}
+
+test "a repeated status and a broken example are refused" {
+    let twice = secured()
+    let op = operation("get", "/a", "a")
+    op.responses.push(ResponseDoc { status: 200, description: "Again" })
+    twice.add(op)
+    assert (try twice.to_json()) is .Err(.DuplicateResponse { .. })
+    let broken = secured()
+    let bad = operation("get", "/a", "a")
+    bad.request = .Some(Content {
+        media_type: "application/json",
+        schema: "{}",
+        examples: [Example { name: "x", value: "{" }],
+    })
+    broken.add(bad)
+    assert (try broken.to_json()) is .Err(.InvalidExample { .. })
+}
+
+test "two types with one schema name are refused" {
+    let document = secured()
+    let _ = document.registry.begin("User", "a.User")
+    let _ = document.registry.begin("User", "b.User")
+    assert (try document.to_json()) is .Err(.DuplicateSchema { .. })
+}

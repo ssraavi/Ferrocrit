@@ -1,0 +1,267 @@
+/// Commands for serving, inspecting and migrating an application.
+///
+/// Call [[run]] from `main` with the application and its database provided.
+namespace ferro.cli
+
+/// What the commands work with.
+pub struct Project {
+    /// Settings of `serve`; its flags change them.
+    pub server: ferro.core.ServeConfig = ferro.core.ServeConfig {},
+    /// Serves with `serve_live` when it is set.
+    pub live: Option<ferro.core.LiveConfig> = .None,
+    /// Every migration, oldest first.
+    pub migrations: Vec<ferro.orm.Migration> = [],
+    /// The tables of the models, for `diff`.
+    pub tables: Vec<ferro.orm.TableDef> = [],
+}
+
+/// Why a command failed; the text is for the user.
+priv struct Failure {
+    priv text: str,
+    /// Exit status: 2 for a wrong command line, otherwise 1.
+    priv status: u8,
+}
+
+/// The help text.
+priv const USAGE: str = "usage: COMMAND [ARGUMENTS]
+
+  serve [--host IP] [--port N] [--workers N] [--threads N]
+                    serve until SIGINT or SIGTERM
+  routes            list the routes
+  openapi           print the OpenAPI document
+  migrate           run the migrations that are still missing
+  revert VERSION    undo the migrations after VERSION; 0 undoes all
+  status            list the migrations and whether they have run
+  diff              print SQL for tables and columns that are missing
+  secret            print a new random secret for sessions
+  help              print this text"
+
+/// Runs one command.
+///
+/// Args:
+///     args: The command line, without the name of the program.
+///     project: The application's settings and migrations.
+///
+/// Returns:
+///     The exit status: 0 for success, 1 for a failure and 2 for a wrong
+///     command line.
+pub fn run(args: Vec<str>, project: Project) -> u8
+    needs {
+        ferro.core.App,
+        ferro.core.Jobs,
+        ferro.core.Topics,
+        ferro.orm.Backend,
+        http.App,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Signals,
+        std.sys.Stdio,
+        std.tasks.Tasks,
+    } {
+    let command = if args.is_empty() { "help" } else { args[0].clone() }
+    try {
+        match command {
+            "serve" => serve(args, project)?
+            "routes" => {
+                for line in ferro.core.route_list() {
+                    say(line)
+                }
+            }
+            "openapi" => print_document()?
+            "migrate" => migrate(project)?
+            "revert" => revert(args, project)?
+            "status" => print_status(project)?
+            "diff" => print_changes(project)?
+            "secret" => print_secret()?
+            "help" | "--help" | "-h" => say(USAGE)
+            _ => fail Failure {
+                text: "Unknown command `$command`\n\n$USAGE",
+                status: 2,
+            },
+        }
+        0
+    } catch {
+        Failure { text, status } => {
+            std.sys.Stdio.eprintln(text)
+            status
+        }
+    }
+}
+
+/// Builds the failure of a command.
+priv fn failure(text: str) -> Failure {
+    Failure { text: text.clone(), status: 1 }
+}
+
+/// Prints a line for the user or another program.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    // Nobody is left to tell when the output is closed.
+    std.sys.Stdio.write_out("$line\n") ?? ()
+}
+
+/// Reads the flags of `serve`.
+priv fn read_flags(args: Vec<str>, base: ferro.core.ServeConfig)
+    -> ferro.core.ServeConfig fails { Failure } {
+    let config = base
+    let at: u64 = 1
+    while at < args.len() {
+        let flag = args[at].clone()
+        let wrong = Failure {
+            text: "Expected a value after `$flag`; see `help`",
+            status: 2,
+        }
+        if at + 1 == args.len() { fail wrong }
+        let value = args[at + 1].clone()
+        match flag {
+            "--host" => {
+                let ip = std.sys.Ipv4Addr.parse(value) ?? fail wrong
+                config.addr = ip.bits()
+            }
+            "--port" => config.port = std.num.parse_u16(value) ?? fail wrong,
+            "--workers" => {
+                config.workers = std.num.parse_u64(value) ?? fail wrong
+            }
+            "--threads" => {
+                config.blocking_threads = std.num.parse_u64(value)
+                    ?? fail wrong
+            }
+            _ => fail Failure {
+                text: "Unknown flag `$flag`; see `help`",
+                status: 2,
+            },
+        }
+        at += 2
+    }
+    config
+}
+
+/// Serves the application.
+priv fn serve(args: Vec<str>, project: Project)
+    needs {
+        ferro.core.App,
+        ferro.core.Jobs,
+        ferro.core.Topics,
+        http.App,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Signals,
+        std.sys.Stdio,
+        std.tasks.Tasks,
+    }
+    fails { Failure } {
+    let config = read_flags(args, project.server)?
+    let host = std.sys.Ipv4Addr.from_bits(config.addr).text()
+    std.sys.Stdio.eprintln("Serving on http://$host:${config.port}")
+    try {
+        if project.live is .Some(live) {
+            ferro.core.serve_live(config, live)?
+        } else {
+            ferro.core.serve(config)?
+        }
+    } catch {
+        problem => fail failure(problem.describe()),
+    }
+}
+
+/// Prints the OpenAPI document.
+priv fn print_document() needs { ferro.core.App, std.sys.Stdio }
+    fails { Failure } {
+    let text = ferro.core.openapi_json() catch {
+        problem => fail failure(std.text.show(problem)),
+    }
+    say(text)
+}
+
+/// Explains why migrations could not run.
+priv fn explain(problem: ferro.orm.MigrationError) -> Failure {
+    failure(match problem {
+        .Order { version } => {
+            "Migration $version is out of order: versions must ascend, and new ones must come last"
+        }
+        .Changed { version } => {
+            "Migration $version was edited after it ran; add a new one instead"
+        }
+        .Unknown { version } => {
+            "Migration $version has run but is not in the project"
+        }
+        other => std.text.show(other),
+    })
+}
+
+/// Runs the missing migrations.
+priv fn migrate(project: Project)
+    needs { ferro.orm.Backend, std.sys.Stdio } fails { Failure } {
+    let done = ferro.orm.migrate(project.migrations) catch {
+        problem => fail explain(problem),
+    }
+    for version in done { say("Migrated to $version") }
+    if done.is_empty() { say("Nothing to migrate") }
+}
+
+/// Undoes the migrations after a version.
+priv fn revert(args: Vec<str>, project: Project)
+    needs { ferro.orm.Backend, std.sys.Stdio } fails { Failure } {
+    let wrong = Failure { text: "usage: revert VERSION", status: 2 }
+    if args.len() != 2 { fail wrong }
+    let version = std.num.parse_i64(args[1]) ?? fail wrong
+    let done = ferro.orm.revert(project.migrations, version) catch {
+        problem => fail explain(problem),
+    }
+    for version in done { say("Reverted $version") }
+    if done.is_empty() { say("Nothing to revert") }
+}
+
+/// Lists the migrations.
+priv fn print_status(project: Project)
+    needs { ferro.orm.Backend, std.sys.Stdio } fails { Failure } {
+    let applied = ferro.orm.applied_migrations() catch {
+        problem => fail explain(problem),
+    }
+    let versions: Set<i64> = Set.new()
+    for record in applied { versions.insert(record.version) }
+    for migration in project.migrations {
+        let mark = if versions.contains(migration.version) { "x" } else { " " }
+        say(
+            "[$mark] ${migration.version} ${migration.name}",
+        )
+    }
+}
+
+/// Prints SQL for what the database lacks.
+priv fn print_changes(project: Project)
+    needs { ferro.orm.Backend, std.sys.Stdio } fails { Failure } {
+    let changes = ferro.orm.missing_changes(project.tables) catch {
+        problem => fail failure(std.text.show(problem)),
+    }
+    for change in changes { say("$change;") }
+}
+
+/// Prints a secret for `ferro.core.SessionConfig`.
+priv fn print_secret() needs { std.sys.Random, std.sys.Stdio }
+    fails { Failure } {
+    let bytes = std.sys.Random.bytes(32) catch {
+        _ => fail failure("The system has no random numbers"),
+    }
+    say(std.enc.base64_str(bytes.view_of(), .UrlNoPad))
+}
+
+test "flags change the settings" {
+    let base = ferro.core.ServeConfig {}
+    let config = read_flags(
+        ["serve", "--host", "0.0.0.0", "--port", "9000"],
+        base,
+    )?
+    assert config.addr == 0
+    assert config.port == 9000
+    assert config.workers == base.workers
+    let missing = try read_flags(["serve", "--port"], base)
+    assert missing is .Err(_)
+    let wrong = try read_flags(["serve", "--port", "x"], base)
+    assert wrong is .Err(_)
+    let unknown = try read_flags(["serve", "--tls", "x"], base)
+    assert unknown is .Err(_)
+}

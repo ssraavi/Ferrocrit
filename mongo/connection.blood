@@ -1,0 +1,287 @@
+/// One connection to a MongoDB server.
+namespace ferro.mongo
+
+/// Where the server is and who logs in.
+pub struct Config {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 27017,
+    pub database: str,
+    /// User name; empty for a server without access control.
+    pub user: str = "",
+    pub password: str = "",
+    /// Database that knows the user.
+    pub auth_database: str = "admin",
+    /// Longest wait for a connection and for each answer.
+    pub timeout_ms: u64 = 30_000,
+    /// Most connections open at once.
+    pub max_connections: u64 = 16,
+}
+
+/// The message type of every request and reply.
+priv const OP_MSG: u64 = 2013
+
+/// Largest reply that is accepted: 64 MiB.
+priv const MAX_REPLY: u64 = 67_108_864
+
+/// Iterations of the password hash; fewer would be unsafe, and more would
+/// let a server keep the client busy.
+priv const MIN_ROUNDS: u64 = 4096
+priv const MAX_ROUNDS: u64 = 1_000_000
+
+/// An open, logged-in connection.
+priv linear struct Connection {
+    priv stream: ferro.wire.Stream,
+    priv last_request: u32,
+    /// Whether an exchange was cut short, so that it cannot be used again.
+    priv broken: bool,
+}
+
+/// Maps a transport error.
+priv fn wire_error(problem: ferro.wire.Error) -> sql.Error {
+    match problem {
+        .Closed => .Connection,
+        .Timeout => .Timeout,
+        .Malformed => .Decode,
+    }
+}
+
+/// Maps a server error number.
+priv fn server_error(code: i64) -> sql.Error {
+    match code {
+        11000 => .UniqueViolation,
+        121 => .Constraint,
+        13 | 18 => .Connection,
+        50 => .Timeout,
+        2 | 9 | 14 | 59 | 238 => .Usage,
+        _ => .Internal,
+    }
+}
+
+/// Sends a document and waits for the reply.
+priv fn exchange(mut connection: Connection, members: Vec<(str, Bson)>)
+    -> Bson needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let body = encode(members)?
+    connection.last_request = connection.last_request.wrapping_add(1)
+    let message = std.bytes.Bytes.with_capacity(body.len() + 21)
+    message.push_u32_le((body.len() + 21).to_u32())
+    message.push_u32_le(connection.last_request)
+    message.push_u32_le(0)
+    message.push_u32_le(OP_MSG.to_u32())
+    message.push_u32_le(0)
+    message.push_byte(0)
+    message.push_bytes(body.view_of())
+    try {
+        connection.stream.write(message.view_of())?
+        read_reply(mut connection)?
+    } catch {
+        problem => {
+            connection.broken = true
+            fail wire_error(problem)
+        }
+    }
+}
+
+/// Reads one reply.
+priv fn read_reply(mut connection: Connection) -> Bson
+    needs { std.sys.Net, std.sys.Poll } fails { ferro.wire.Error } {
+    let head = ferro.wire.Reader.new(connection.stream.read(21)?)
+    let size = head.unsigned(4)?
+    head.skip(4)?
+    let answered = head.unsigned(4)?
+    let kind = head.unsigned(4)?
+    let flags = head.unsigned(4)?
+    let section = head.unsigned(1)?
+    let expected = answered == connection.last_request.to_u64()
+        && kind == OP_MSG
+        && section == 0
+    if !expected || size < 26 || size > MAX_REPLY {
+        fail ferro.wire.Error.Malformed
+    }
+    let rest = connection.stream.read(size - 21)?
+    // The lowest flag announces a checksum after the document.
+    if flags & 1 != 0 { rest.truncate(rest.len() - 4) }
+    decode(move rest)?
+}
+
+/// Runs a command.
+///
+/// Args:
+///     connection: Where to run it.
+///     database: The database it applies to.
+///     members: The command; its name is the first member.
+///
+/// Returns:
+///     The reply; fails when the command or one of its writes failed.
+priv fn run(
+    mut connection: Connection,
+    database: str,
+    members: Vec<(str, Bson)>,
+) -> Bson needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let request = members.clone()
+    request.push(("$$db", .Text(database.clone())))
+    let reply = exchange(mut connection, request)?
+    let ok = match reply.get("ok") {
+        .Some(value) => value.as_i64() ?? 0,
+        .None => 0,
+    }
+    if ok != 1 { fail server_error(code_of(reply)) }
+    if reply.get("writeErrors") is .Some(.Array(errors)) {
+        if errors.len() > 0 { fail server_error(code_of(errors[0])) }
+    }
+    reply
+}
+
+/// Returns the error number in a document, or 0.
+priv fn code_of(document: Bson) -> i64 {
+    match document.get("code") {
+        .Some(value) => value.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+/// Opens a connection and logs in.
+priv fn open_connection(config: Config) -> Connection
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let stream = ferro.wire.connect(
+        config.host,
+        config.port,
+        config.timeout_ms,
+    ) catch { problem => fail wire_error(problem) }
+    let connection = Connection {
+        stream: move stream,
+        last_request: 0,
+        broken: false,
+    }
+    let ready = try greet(mut connection, config)
+    if ready is .Err(problem) {
+        close_connection(move connection)
+        fail problem
+    }
+    connection
+}
+
+/// Closes a connection.
+priv fn close_connection(move connection: Connection)
+    needs { std.sys.Net, std.sys.Poll } {
+    let Connection { stream, .. } = move connection
+    stream.close()
+}
+
+/// Checks that the server takes writes, and logs in.
+priv fn greet(mut connection: Connection, config: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let hello = run(mut connection, "admin", [("hello", .Int(1))])?
+    if hello.get("isWritablePrimary") is .Some(.Bool(false)) {
+        fail sql.Error.Connection
+    }
+    if !config.user.is_empty() { log_in(mut connection, config)? }
+}
+
+/// Logs in with SCRAM-SHA-256, which also proves that the server knows the
+/// password.
+priv fn log_in(mut connection: Connection, config: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { sql.Error } {
+    let random = std.sys.Random.bytes(24) catch {
+        _ => fail sql.Error.Internal,
+    }
+    let nonce = std.enc.base64_str(random.view_of(), .Standard)
+    let user = config.user.replace("=", "=3D").replace(",", "=2C")
+    let first = "n=$user,r=$nonce"
+    let started = run(mut connection, config.auth_database, [
+        ("saslStart", .Int(1)),
+        ("mechanism", .Text("SCRAM-SHA-256")),
+        ("payload", .Bytes(std.bytes.of_str("n,,$first"))),
+        ("options", .Document([("skipEmptyExchange", .Bool(true))])),
+    ])?
+    let challenge = payload_of(started)?
+    let encoded = part_of(challenge, "s=")?
+    let salt = std.enc.base64_decode_vec(encoded, .Standard)
+        ?? fail sql.Error.Connection
+    let rounds = std.num.parse_u64(part_of(challenge, "i=")?)
+        ?? fail sql.Error.Connection
+    let joined = part_of(challenge, "r=")?
+    if !joined.starts_with(nonce) || joined.len() == nonce.len()
+        || rounds < MIN_ROUNDS || rounds > MAX_ROUNDS {
+        fail sql.Error.Connection
+    }
+    let last = "c=biws,r=$joined"
+    let transcript = "$first,$challenge,$last"
+    let (proof, expected) = prove(
+        config.password,
+        salt.view_of(),
+        rounds.to_u32(),
+        transcript,
+    )?
+    let .Some(id) = started.get("conversationId") else {
+        fail sql.Error.Connection
+    }
+    let ended = run(mut connection, config.auth_database, [
+        ("saslContinue", .Int(1)),
+        ("conversationId", id.to_owned()),
+        ("payload", .Bytes(std.bytes.of_str("$last,p=$proof"))),
+    ])?
+    if part_of(payload_of(ended)?, "v=")? != expected {
+        fail sql.Error.Connection
+    }
+    if ended.get("done") is .Some(.Bool(true)) { return }
+    // Older servers want one more, empty message.
+    let _ = run(mut connection, config.auth_database, [
+        ("saslContinue", .Int(1)),
+        ("conversationId", id.to_owned()),
+        ("payload", .Bytes([])),
+    ])?
+}
+
+/// Computes the proof of the client and the signature of the server.
+///
+/// It fails when the server asks for an impossible number of rounds.
+priv fn prove(password: str, salt: [u8], rounds: u32, transcript: str)
+    -> (str, str) fails { sql.Error } {
+    let salted: [u8; 32] = [0; 32]
+    std.crypto.pbkdf2_hmac_sha256_into(password, salt, rounds, mut salted)
+        ?? fail sql.Error.Connection
+    let client = std.crypto.hmac_sha256(salted, "Client Key")
+    let hash = std.crypto.Sha256.new()
+    hash.update(client)
+    let signature = std.crypto.hmac_sha256(hash.finish(), transcript)
+    let proof: Vec<u8> = []
+    for i in 0..32 { proof.push(client[i] ^ signature[i]) }
+    let server = std.crypto.hmac_sha256(salted, "Server Key")
+    let expected = std.crypto.hmac_sha256(server, transcript)
+    (
+        std.enc.base64_str(proof.view_of(), .Standard),
+        std.enc.base64_str(expected, .Standard),
+    )
+}
+
+/// Returns the text that a login step answered.
+priv fn payload_of(reply: Bson) -> str fails { sql.Error } {
+    match reply.get("payload") {
+        .Some(.Bytes(bytes)) => {
+            std.bytes.to_str(bytes.view_of()) ?? fail sql.Error.Connection
+        }
+        .Some(.Text(text)) => text.clone(),
+        _ => fail sql.Error.Connection,
+    }
+}
+
+/// Returns the value of one part of a challenge, such as `r=...`.
+priv fn part_of(text: str, name: str) -> str fails { sql.Error } {
+    for part in text.split(",") {
+        if part.starts_with(name) { return part[name.len()..].clone() }
+    }
+    fail sql.Error.Connection
+}
+
+test "the login matches the example of RFC 7677" {
+    let first = "n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let nonce = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0"
+    let salt = std.enc.base64_decode_vec("W22ZaJ0SNY7soEsUEjb6gQ==", .Standard)?
+    let transcript = "$first,r=$nonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=$nonce"
+    let (proof, server) = prove("pencil", salt.view_of(), 4096, transcript)?
+    assert proof == "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    assert server == "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+}

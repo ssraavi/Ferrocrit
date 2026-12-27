@@ -21,6 +21,39 @@ pub service Backend {
     fn execute(text: str, params: [sql.Val]) -> i64 fails { sql.Error }
     /// Runs several statements without parameters, such as DDL.
     fn script(text: str) fails { sql.Error }
+    /// Runs an `INSERT` and returns the key that the database generated.
+    ///
+    /// Only databases without `RETURNING` need it.
+    fn insert(_text: str, _params: [sql.Val]) -> i64 fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+
+    /// Starts a transaction; see [[atomic]].
+    fn begin() -> u64 fails { sql.Error } { fail sql.Error.Usage }
+    /// Stores what a transaction did.
+    fn commit(_tx: u64) fails { sql.Error } { fail sql.Error.Usage }
+    /// Undoes what a transaction did.
+    fn rollback(_tx: u64) fails { sql.Error } { fail sql.Error.Usage }
+    /// Like [[Backend.fetch]], inside a transaction.
+    fn fetch_in(_tx: u64, _text: str, _params: [sql.Val]) -> Cells
+        fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+    /// Like [[Backend.execute]], inside a transaction.
+    fn execute_in(_tx: u64, _text: str, _params: [sql.Val]) -> i64
+        fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+    /// Like [[Backend.insert]], inside a transaction.
+    fn insert_in(_tx: u64, _text: str, _params: [sql.Val]) -> i64
+        fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+
+    /// Whether anybody listens to [[Backend.notify]].
+    fn observes() -> bool { false }
+    /// Hears about writes of querysets; see [[Observed]].
+    fn notify(_change: Change) fails { sql.Error } {}
 }
 
 /// The cells of a result, row after row.
@@ -48,6 +81,27 @@ pub fn Cells.row_count(cells: Cells) -> u64 {
     if cells.width == 0 { 0 } else { cells.values.len() / cells.width }
 }
 
+/// Returns the number of cells per row.
+pub fn Cells.width(cells: Cells) -> u64 { cells.width }
+
+/// Returns whether the cell `ahead` places on is `NULL`.
+///
+/// Args:
+///     cells: The result.
+///     ahead: Distance from the next cell; 0 for the next cell itself.
+///
+/// Returns:
+///     Whether it is `NULL`; also `true` after the last cell.
+pub fn Cells.is_null(cells: Cells, ahead: u64) -> bool {
+    match cells.values.get_view(cells.position + ahead) {
+        .Some(cell) => cell.is_null(),
+        .None => true,
+    }
+}
+
+/// Leaves out the next `count` cells.
+pub fn Cells.skip(mut cells: Cells, count: u64) { cells.position += count }
+
 /// Returns whether any cell is left.
 pub fn Cells.has_next(cells: Cells) -> bool {
     cells.position < cells.values.len()
@@ -72,8 +126,7 @@ pub fn Cells.next<T: ColumnType>(mut cells: Cells) -> T from {}
 
 /// Runs querysets on any `sql.Db` layer.
 ///
-/// It is the way to use PostgreSQL, or to take part in a `sql.tx` through
-/// `sql.InTx`. For SQLite, `ferro.sqlite` is faster.
+/// It is the way to use PostgreSQL. For SQLite, `ferro.sqlite` is faster.
 pub layer OverSql: Backend needs { sql.Db } {
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
 
@@ -84,10 +137,7 @@ pub layer OverSql: Backend needs { sql.Db } {
         } else {
             .Returning
         }
-        match move sql.Db.run(.Auto, kind, text, params, statement_id(text))? {
-            .Rows(rows) => flatten(move rows),
-            _ => fail sql.Error.Internal,
-        }
+        run_rows(.Auto, kind, text, params)?
     }
 
     fn execute(text: str, params: [sql.Val]) -> i64 fails { sql.Error } {
@@ -95,6 +145,42 @@ pub layer OverSql: Backend needs { sql.Db } {
     }
 
     fn script(text: str) fails { sql.Error } { sql.exec_script(text)? }
+
+    fn begin() -> u64 fails { sql.Error } { sql.Db.begin(.Immediate)? }
+
+    fn commit(tx: u64) fails { sql.Error } { sql.Db.commit(tx)? }
+
+    fn rollback(tx: u64) fails { sql.Error } { sql.Db.rollback(tx)? }
+
+    fn fetch_in(tx: u64, text: str, params: [sql.Val]) -> Cells
+        fails { sql.Error } {
+        let reads = text.starts_with("SELECT ")
+        let kind: sql.BatchKind = if reads { .Query } else { .Returning }
+        run_rows(.In(tx), kind, text, params)?
+    }
+
+    fn execute_in(tx: u64, text: str, params: [sql.Val]) -> i64
+        fails { sql.Error } {
+        let id = statement_id(text)
+        match move sql.Db.run(.In(tx), .Exec, text, params, id)? {
+            .Exec { changes } => changes,
+            .Rows(_) => fail sql.Error.Internal,
+        }
+    }
+}
+
+/// Runs a statement that returns rows.
+priv fn run_rows(
+    scope_of: sql.TxScope,
+    kind: sql.BatchKind,
+    text: str,
+    params: [sql.Val],
+) -> Cells needs { sql.Db } fails { sql.Error } {
+    let id = statement_id(text)
+    match move sql.Db.run(scope_of, kind, text, params, id)? {
+        .Rows(rows) => flatten(move rows),
+        _ => fail sql.Error.Internal,
+    }
 }
 
 /// Identifies a statement for the connection's cache; never 0.

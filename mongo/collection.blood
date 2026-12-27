@@ -1,0 +1,344 @@
+/// Runs the querysets of one model.
+///
+/// A model's table is a collection, its primary key is `_id`, and its other
+/// columns are fields. Joins, reports and subqueries fail with `Usage`.
+namespace ferro.mongo
+
+/// Documents sent with one insert.
+priv const DOCUMENTS_PER_INSERT: u64 = 1000
+
+/// Collection that numbers the rows of models with an `auto` key.
+priv const COUNTERS: str = "ferro_counters"
+
+/// Runs a command and maps its error.
+priv fn send(members: Vec<(str, Bson)>) -> Bson needs { Server }
+    fails { ferro.orm.Error } {
+    Server.command(members) catch {
+        problem => fail ferro.orm.Error.Database(problem),
+    }
+}
+
+/// Turns a translation problem into an ORM error.
+priv fn translated<T>(move result: Result<T, sql.Error>) -> T
+    fails { ferro.orm.Error } {
+    match move result {
+        .Ok(value) => value,
+        .Err(problem) => fail ferro.orm.Error.Database(problem),
+    }
+}
+
+/// Fails for queries that need more than one collection, or SQL.
+priv fn check_plan(plan: ferro.orm.Plan) fails { ferro.orm.Error } {
+    let plain = plan.joins.is_empty()
+        && plan.terms.is_empty()
+        && plan.groups.is_empty()
+        && plan.having.is_empty()
+        && plan.lock is .None
+        && !plan.distinct
+    if !plain { fail ferro.orm.Error.Database(sql.Error.Usage) }
+}
+
+/// Fetches every matching row.
+pub fn all<M: ferro.orm.Model>(set: ferro.orm.QuerySet<M>) -> Vec<M>
+    from {} needs { Server } fails { ferro.orm.Error } {
+    let plan = set.plan()
+    check_plan(plan)?
+    // MongoDB reads a limit of 0 as none.
+    if plan.limit is .Some(0) { return [] }
+    let key = ferro.orm.Model.key<M>()
+    let command: Vec<(str, Bson)> = [
+        ("find", .Text(plan.table.clone())),
+        ("filter", translated(try filter_document(plan.filters, key))?),
+    ]
+    if !plan.ordering.is_empty() {
+        command.push(("sort", translated(try sort_of(plan, key))?))
+    }
+    if plan.offset > 0 {
+        command.push(("skip", .Int(plan.offset.to_i64())))
+    }
+    if plan.limit is .Some(limit) {
+        command.push(("limit", .Int(capped(limit))))
+    }
+    let rows: Vec<M> = []
+    let reply = send(command)?
+    loop {
+        let cursor = reply.get("cursor") ?? {
+            fail ferro.orm.Error.Database(sql.Error.Decode)
+        }
+        let name = if cursor.get("firstBatch") is .Some(_) {
+            "firstBatch"
+        } else {
+            "nextBatch"
+        }
+        if cursor.get(name) is .Some(.Array(documents)) {
+            for document in documents {
+                rows.push(translated(try decode_row<M>(document, key))?)
+            }
+        }
+        let id = match cursor.get("id") {
+            .Some(value) => value.as_i64() ?? 0,
+            .None => 0,
+        }
+        if id == 0 { break }
+        reply = send([
+            ("getMore", .Int(id)),
+            ("collection", .Text(plan.table.clone())),
+        ])?
+    }
+    rows
+}
+
+/// Returns a count that fits the signed numbers of MongoDB.
+priv fn capped(count: u64) -> i64 {
+    std.num.min(count, std.i64.MAX.to_u64()).to_i64()
+}
+
+/// Translates the ordering of a query.
+priv fn sort_of(plan: ferro.orm.Plan, key: str) -> Bson
+    fails { sql.Error } {
+    let members: Vec<(str, Bson)> = []
+    for term in plan.ordering {
+        let column = column_of(term.expr, key) ?? fail sql.Error.Usage
+        members.push((column, .Int(if term.descending { -1 } else { 1 })))
+    }
+    .Document(members)
+}
+
+/// Builds a row from a document; a missing field reads as `NULL`.
+priv fn decode_row<M: ferro.orm.Model>(document: Bson, key: str) -> M
+    from {} fails { sql.Error } {
+    let columns = ferro.orm.Model.columns<M>()
+    let values: Vec<sql.Val> = Vec.with_capacity(columns.len())
+    for column in columns {
+        values.push(match document.get(stored_name(column.name, key)) {
+            .Some(value) => to_sql(value, column.kind)?,
+            .None => .Null,
+        })
+    }
+    let cells = ferro.orm.Cells.new(columns.len(), move values)
+    ferro.orm.Model.decode<M>(mut cells)?
+}
+
+/// Fetches the first row, or `.None`.
+pub fn first<M: ferro.orm.Model>(move set: ferro.orm.QuerySet<M>)
+    -> Option<M> from {} needs { Server } fails { ferro.orm.Error } {
+    let cap = std.num.min(set.plan().limit ?? 1, 1)
+    let rows = all(set.limit(cap))?
+    (try rows.pop()).ok()
+}
+
+/// Fetches the only row matching `predicate`.
+///
+/// Returns:
+///     The row; fails with `DoesNotExist` or `MultipleObjectsReturned`.
+pub fn get<M: ferro.orm.Model>(
+    move set: ferro.orm.QuerySet<M>,
+    move predicate: ferro.orm.Expr,
+) -> M from {} needs { Server } fails { ferro.orm.Error } {
+    let cap = std.num.min(set.plan().limit ?? 2, 2)
+    let rows = all(set.filter(move predicate).limit(cap))?
+    if rows.len() > 1 { fail ferro.orm.Error.MultipleObjectsReturned }
+    rows.pop() ?? fail ferro.orm.Error.DoesNotExist
+}
+
+/// Counts the matching rows.
+pub fn count<M: ferro.orm.Model>(set: ferro.orm.QuerySet<M>) -> u64
+    from {} needs { Server } fails { ferro.orm.Error } {
+    let plan = set.plan()
+    check_plan(plan)?
+    if plan.limit is .Some(0) { return 0 }
+    let key = ferro.orm.Model.key<M>()
+    let command: Vec<(str, Bson)> = [
+        ("count", .Text(plan.table.clone())),
+        ("query", translated(try filter_document(plan.filters, key))?),
+    ]
+    if plan.offset > 0 {
+        command.push(("skip", .Int(plan.offset.to_i64())))
+    }
+    if plan.limit is .Some(limit) {
+        command.push(("limit", .Int(capped(limit))))
+    }
+    affected(send(command)?).to_u64()
+}
+
+/// Returns whether any row matches.
+pub fn exists<M: ferro.orm.Model>(move set: ferro.orm.QuerySet<M>) -> bool
+    from {} needs { Server } fails { ferro.orm.Error } {
+    first(set)? is .Some(_)
+}
+
+/// Returns how many documents a command reports.
+priv fn affected(reply: Bson) -> i64 {
+    match reply.get("n") {
+        .Some(value) => value.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+/// Reserves keys for `amount` new rows and returns the first one.
+priv fn next_keys(table: str, amount: i64) -> i64 needs { Server }
+    fails { ferro.orm.Error } {
+    let reply = send([
+        ("findAndModify", .Text(COUNTERS.clone())),
+        ("query", single("_id", .Text(table.clone()))),
+        ("update", single("$$inc", single("last", .Int(amount)))),
+        ("upsert", .Bool(true)),
+        ("new", .Bool(true)),
+    ])?
+    let number: Option<i64> = .None
+    if reply.get("value") is .Some(document) {
+        if document.get("last") is .Some(value) { number = value.as_i64() }
+    }
+    let end = number ?? fail ferro.orm.Error.Database(sql.Error.Decode)
+    end - amount + 1
+}
+
+/// Returns whether the database numbers the rows of `M`.
+priv fn is_numbered<M: ferro.orm.Model>() -> bool from {} {
+    for column in ferro.orm.Model.columns<M>() {
+        if column.flags & ferro.orm.IS_AUTO != 0 { return true }
+    }
+    false
+}
+
+/// Builds the document of a row; `number` replaces a generated key.
+priv fn encode_row<M: ferro.orm.Model>(row: M, number: Option<i64>) -> Bson
+    fails { sql.Error } {
+    let key = ferro.orm.Model.key<M>()
+    let members: Vec<(str, Bson)> = []
+    if number is .Some(id) { members.push(("_id", .Int(id))) }
+    for assignment in ferro.orm.Model.values<M>(row) {
+        let name = stored_name(assignment.column, key)
+        members.push((name, constant(assignment.value)?))
+    }
+    .Document(members)
+}
+
+/// Inserts a row and returns it as stored.
+pub fn create<M: ferro.orm.Model>(
+    set: ferro.orm.QuerySet<M>,
+    object: M,
+) -> M from {} needs { Server } fails { ferro.orm.Error } {
+    let table = set.plan().table
+    let number = if is_numbered<M>() {
+        Option<i64>.Some(next_keys(table, 1)?)
+    } else {
+        Option<i64>.None
+    }
+    let document = translated(try encode_row<M>(object, number))?
+    let _ = send([
+        ("insert", .Text(table.clone())),
+        ("documents", .Array([document.clone()])),
+    ])?
+    translated(try decode_row<M>(document, ferro.orm.Model.key<M>()))?
+}
+
+/// Inserts rows, in order, until one fails.
+///
+/// MongoDB does not undo the ones before it.
+///
+/// Returns:
+///     The number of rows stored.
+pub fn bulk_create<M: ferro.orm.Model>(
+    set: ferro.orm.QuerySet<M>,
+    rows: Vec<M>,
+) -> i64 from {} needs { Server } fails { ferro.orm.Error } {
+    if rows.is_empty() { return 0 }
+    let table = set.plan().table
+    let numbered = is_numbered<M>()
+    let next: i64 = if numbered {
+        next_keys(table, rows.len().to_i64())?
+    } else {
+        0
+    }
+    let stored: i64 = 0
+    let documents: Vec<Bson> = []
+    for i in 0..rows.len() {
+        let number = if numbered {
+            Option<i64>.Some(next + i.to_i64())
+        } else {
+            Option<i64>.None
+        }
+        documents.push(translated(try encode_row<M>(rows[i], number))?)
+        if documents.len() < DOCUMENTS_PER_INSERT && i + 1 < rows.len() {
+            continue
+        }
+        let batch = std.mem.replace(mut documents, [])
+        stored += affected(send([
+            ("insert", .Text(table.clone())),
+            ("documents", .Array(move batch)),
+        ])?)
+    }
+    stored
+}
+
+/// Selects the rows that a write applies to.
+///
+/// A write has no limit, so the keys are read first when there is one.
+priv fn target_of<M: ferro.orm.Model>(set: ferro.orm.QuerySet<M>) -> Bson
+    from {} needs { Server } fails { ferro.orm.Error } {
+    let plan = set.plan()
+    check_plan(plan)?
+    let key = ferro.orm.Model.key<M>()
+    if plan.is_flat() {
+        return translated(try filter_document(plan.filters, key))?
+    }
+    let keys: Vec<Bson> = []
+    for row in all(set)? {
+        keys.push(translated(try constant(ferro.orm.Model.key_of<M>(row)))?)
+    }
+    single("_id", single("$$in", .Array(keys)))
+}
+
+/// Changes every matching row and returns how many matched.
+pub fn update<M: ferro.orm.Model>(
+    set: ferro.orm.QuerySet<M>,
+    values: Vec<ferro.orm.Assignment>,
+) -> i64 from {} needs { Server } fails { ferro.orm.Error } {
+    let key = ferro.orm.Model.key<M>()
+    let change = translated(try update_document(values.view_of(), key))?
+    let target = target_of(set)?
+    affected(send([
+        ("update", .Text(set.plan().table.clone())),
+        ("updates", .Array([.Document([
+            ("q", target),
+            ("u", change),
+            ("multi", .Bool(true)),
+        ])])),
+    ])?)
+}
+
+/// Deletes every matching row and returns how many there were.
+pub fn delete<M: ferro.orm.Model>(set: ferro.orm.QuerySet<M>) -> i64
+    from {} needs { Server } fails { ferro.orm.Error } {
+    let target = target_of(set)?
+    affected(send([
+        ("delete", .Text(set.plan().table.clone())),
+        ("deletes", .Array([.Document([
+            ("q", target),
+            ("limit", .Int(0)),
+        ])])),
+    ])?)
+}
+
+/// Creates the indexes that a model asks for with `unique` and `index`.
+pub fn create_indexes<M: ferro.orm.Model>() needs { Server }
+    fails { ferro.orm.Error } {
+    let table = ferro.orm.Model.table<M>()
+    let indexes: Vec<Bson> = []
+    for column in ferro.orm.Model.columns<M>() {
+        let unique = column.flags & ferro.orm.IS_UNIQUE != 0
+        if !unique && column.flags & ferro.orm.IS_INDEXED == 0 { continue }
+        let members: Vec<(str, Bson)> = [
+            ("key", single(column.name, .Int(1))),
+            ("name", .Text("${column.name}_index")),
+        ]
+        if unique { members.push(("unique", .Bool(true))) }
+        indexes.push(.Document(members))
+    }
+    if indexes.is_empty() { return }
+    let _ = send([
+        ("createIndexes", .Text(table)),
+        ("indexes", .Array(indexes)),
+    ])?
+}

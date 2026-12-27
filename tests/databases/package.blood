@@ -1,0 +1,20 @@
+/// Checks of the ORM on SQLite, PostgreSQL, MySQL and MongoDB.
+Package {
+    name: "tests.databases"
+    version: "0.1.0"
+    entry: "tests.databases.main"
+    deps: [
+        Dep { name: "ferro.mongo", caps: [.Clock, .Net, .Random] }
+        Dep { name: "ferro.mysql", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "ferro.orm", caps: [.Clock] }
+        Dep { name: "ferro.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep {
+            name: "sql.pg"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+}

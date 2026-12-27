@@ -1,0 +1,508 @@
+/// Serves HTTP/2, on threads instead of the event loop.
+namespace ferro.core
+
+/// Where and how to serve HTTP/2.
+@derive(Copy)
+pub struct Http2Config {
+    /// IPv4 address in host byte order.
+    pub addr: u32 = http.LOOPBACK,
+    pub port: u16 = 8443,
+    /// Connections served at once, with one thread each. Further clients
+    /// wait. A connection answers its requests one after another.
+    pub connections: u64 = 64,
+    /// Time after which a quiet connection is closed.
+    pub idle_ms: u64 = 60_000,
+}
+
+/// Time for a handshake or for sending one response, in nanoseconds.
+priv const STEP_NS: u64 = 10_000_000_000
+
+/// Longest wait before looking whether the server is stopping.
+priv const LOOK_NS: u64 = 250_000_000
+
+/// Threads that run the application for HTTP/1.1 clients.
+priv const FALLBACK_THREADS: u64 = 8
+
+/// Token of the listener.
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// A request of an HTTP/1.1 client, and where its answer goes.
+priv linear struct Call {
+    priv request: http.WireRequest,
+    /// The bytes that the request points into.
+    priv input: std.bytes.Bytes,
+    priv answer: std.sync.Sink<http.Response>,
+}
+
+/// What the threads of an HTTP/2 server share.
+priv struct Hub {
+    priv connections: std.sync.Channel<std.os.Fd>,
+    priv calls: std.sync.Channel<Call>,
+    priv stopping: std.sync.Atomic<bool>,
+    priv idle_ns: u64,
+}
+
+/// Serves the provided application over HTTP/2 until SIGINT or SIGTERM.
+///
+/// With a certificate it serves HTTPS, and clients without HTTP/2 get
+/// HTTP/1.1. Without one it expects HTTP/2 from the first byte, as proxies
+/// send it to a backend. WebSockets and event streams answer with 503.
+///
+/// Args:
+///     config: Address, port and number of connections.
+///     certificate: The certificate of the server, if it has one.
+///
+/// Returns:
+///     Nothing after a clean stop.
+pub fn serve_http2(config: Http2Config, certificate: Option<Certificate>)
+    needs {
+        App,
+        http.App,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Signals,
+        std.tasks.Tasks,
+    }
+    fails { ServeError } {
+    let router = http.compile_app() catch {
+        problem => fail ServeError.Routes(problem),
+    }
+    // A bad certificate is reported before anything starts.
+    close_identity(move open_identity(certificate)?)
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        problem => fail ServeError.Io(problem),
+    }
+    defer signals.close() ?? ()
+    let listener = open_listener(config) catch {
+        problem => fail ServeError.Io(problem),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    App.on_start() catch { problem => fail ServeError.Start(problem) }
+    let hub = Hub {
+        connections: std.sync.Channel.new<std.os.Fd>(
+            std.num.max(config.connections, 1),
+        ),
+        calls: std.sync.Channel.unbounded<Call>(),
+        stopping: std.sync.Atomic.new(false),
+        idle_ns: config.idle_ms * 1_000_000,
+    }
+    let end = scope {
+        let threads =
+            Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..config.connections {
+            threads.push_linear(fork {
+                answer_clients(hub, router, certificate)
+            })
+        }
+        if certificate is .Some(_) {
+            for _ in 0..FALLBACK_THREADS {
+                threads.push_linear(fork { answer_calls(hub, router) })
+            }
+        }
+        let end = try accept_clients(listener, signals, hub.connections)
+        hub.stopping.store(true, .Release)
+        hub.connections.close()
+        // The fallback threads end after the connections that need them.
+        let rest = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for thread in move threads { rest.push_linear(move thread) }
+        join_in_turn(hub, move rest, config.connections)
+        end
+    }
+    close_hub(move hub)
+    App.on_stop()
+    if end is .Err(problem) { fail ServeError.Io(problem) }
+}
+
+/// Joins the connection threads, then the ones that answer their calls.
+priv fn join_in_turn(
+    hub: Hub,
+    move threads: Vec<std.tasks.Task<(), std.tasks.NoError>>,
+    connections: u64,
+) needs { std.tasks.Tasks } {
+    let joined: u64 = 0
+    for thread in move threads {
+        if joined == connections { hub.calls.close() }
+        joined += 1
+        thread.join_ok()
+    }
+}
+
+/// Releases a hub whose threads have ended.
+priv fn close_hub(move hub: Hub) needs { std.sys.Net } {
+    let Hub { connections, calls, .. } = move hub
+    for fd in move std.sync.Channel.into_vec(move connections) {
+        std.sys.Net.close_quiet(move fd)
+    }
+    for call in move std.sync.Channel.into_vec(move calls) {
+        let Call { answer, .. } = move call
+        answer.release()
+    }
+}
+
+/// Releases the keys of a TLS server, if there is one.
+priv fn close_identity(move identity: Option<tls.TlsServer>) {
+    match move identity {
+        .Some(server) => server.close(),
+        .None => {}
+    }
+}
+
+/// Opens the listening socket.
+priv fn open_listener(config: Http2Config) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(
+        std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr.from_bits(config.addr),
+            port: config.port,
+        },
+        std.sys.ListenOptions {},
+    )?
+}
+
+/// Accepts connections until a signal arrives.
+priv fn accept_clients(
+    listener: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    connections: std.sync.Channel<std.os.Fd>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Signals }
+    fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        LISTENER,
+        std.sys.Interest.of(.Readable),
+    )?
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sys.Signals.try_recv(signals)? is .None {
+        events.clear()
+        let count = std.sys.Poll.wait(mut poller, mut events, .Some(LOOK_NS))?
+        if count == 0 { continue }
+        match move (try std.sys.Net.accept(listener)) {
+            // Waiting here leaves further clients in the kernel's queue.
+            .Ok(fd) => match move connections.send(move fd) {
+                .Ok(_) => {}
+                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                    std.sys.Net.close_quiet(move item)
+                }
+            },
+            // The client may have left in the meantime.
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Prepares a certificate, if there is one.
+priv fn open_identity(certificate: Option<Certificate>)
+    -> Option<tls.TlsServer> fails { ServeError } {
+    if certificate is .Some(pem) {
+        .Some(move open_certificate(pem, ["h2", "http/1.1"])?)
+    } else {
+        .None
+    }
+}
+
+/// Serves connections until there are no more.
+///
+/// Each thread prepares the certificate for itself, because threads cannot
+/// share a `tls.TlsServer`.
+priv fn answer_clients(
+    hub: Hub,
+    router: http.Router,
+    certificate: Option<Certificate>,
+)
+    needs {
+        http.App,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+    } {
+    let identity = open_identity(certificate) ?? return
+    defer close_identity(move identity)
+    while (try hub.connections.recv()).ok() is .Some(fd) {
+        if hub.stopping.load(.Acquire) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        // A broken connection concerns only its client.
+        answer_client(hub, router, identity, move fd) ?? ()
+    }
+}
+
+/// Serves one connection until it ends.
+priv fn answer_client(
+    hub: Hub,
+    router: http.Router,
+    identity: Option<tls.TlsServer>,
+    move fd: std.os.Fd,
+)
+    needs {
+        http.App,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+    }
+    fails { http.FetchError } {
+    let config = http.H2Config {
+        max_body: MAX_BODY,
+        max_send_body: http.DEFAULT_WORKER_MAX_RESPONSE_BYTES,
+        max_send_buffered: 2 * http.DEFAULT_WORKER_MAX_RESPONSE_BYTES,
+    }
+    match identity {
+        .None => {
+            let peer = http.H2Socket.accept(move fd, config)?
+            answer_stream(hub, router, move peer)
+        }
+        .Some(server) => {
+            let limit = std.sys.Clock.now() + STEP_NS
+            match move http.accept_tls(move fd, server, config, limit)? {
+                .Http2 { peer } => answer_stream(hub, router, move peer),
+                .Http1 { peer } => {
+                    let relay = Relay { calls: hub.calls.sink() }
+                    defer close_relay(move relay)
+                    peer.serve(
+                        mut relay,
+                        http.Config { max_body: MAX_BODY },
+                    )?
+                }
+            }
+        }
+    }
+}
+
+/// What came from an HTTP/2 client.
+priv enum Step {
+    Message { stream: u32, message: http.H2Message },
+    /// Nothing that needs an answer, or nothing in time.
+    Nothing,
+    End,
+}
+
+/// Waits for the next request of an HTTP/2 client.
+priv fn next_step(mut peer: http.H2Socket, limit: u64) -> Step
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { http.FetchError } {
+    try {
+        match peer.next(limit)? {
+            .Some(.Message { stream, message }) => {
+                Step.Message { stream, message }
+            }
+            .Some(_) => Step.Nothing,
+            .None => Step.End,
+        }
+    } catch {
+        http.FetchError.Timeout {} => Step.Nothing,
+        http.H2Error { stream, .. } => {
+            // Errors of one stream leave the others alone.
+            if stream == 0 { Step.End } else { Step.Nothing }
+        }
+        problem => fail problem,
+    }
+}
+
+/// Answers the requests of an HTTP/2 connection one after another.
+priv fn answer_stream(
+    hub: Hub,
+    router: http.Router,
+    move peer: http.H2Socket,
+) needs { http.App, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let heard = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        if hub.stopping.load(.Acquire) || now - heard > hub.idle_ns {
+            peer.drain()
+            peer.flush(now + STEP_NS) ?? ()
+            break
+        }
+        match next_step(mut peer, now + LOOK_NS) ?? Step.End {
+            .Message { stream, message } => {
+                let response = dispatch(router, message)
+                let sent = try peer.respond(stream, move response)
+                if sent is .Err(_) { peer.reset(stream, .Internal) }
+                heard = std.sys.Clock.now()
+                let flushed = try peer.flush(heard + STEP_NS)
+                if flushed is .Err(_) { break }
+            }
+            .Nothing => {}
+            .End => break,
+        }
+    }
+    peer.close()
+}
+
+/// Runs the application for one HTTP/2 request.
+priv fn dispatch(router: http.Router, message: http.H2Message)
+    -> http.H2Message needs { http.App } {
+    match read_message(message) {
+        .Some(request) => {
+            let is_head = request.method() is .Head
+            let response = without_live(http.dispatch(router, mut request))
+            write_message(move response, is_head)
+        }
+        .None => http.H2Message.response(400, ""),
+    }
+}
+
+/// Replaces an answer that needs a live connection.
+priv fn without_live(move response: http.Response) -> http.Response {
+    if response.headers.is_empty() { return response }
+    let live = response.header(SOCKET_MARK) is .Some(_)
+        || response.header(STREAM_MARK) is .Some(_)
+    if live { not_live() } else { response }
+}
+
+/// Returns whether bytes would break out of an HTTP/1.1 line.
+priv fn breaks_line(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] == '\r' || bytes[i] == '\n' || bytes[i] == 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Turns an HTTP/2 message into a request, or `.None` when it is invalid.
+///
+/// The request parser of `pkg/http` reads HTTP/1.1, so this writes that.
+priv fn read_message(message: http.H2Message) -> Option<http.Request> {
+    let method = ""
+    let path = ""
+    let lines = std.bytes.Bytes.new()
+    for field in message.headers {
+        let name = std.bytes.to_str(field.name.view_of()) ?? return .None
+        let value = field.value.view_of()
+        if breaks_line(name) || breaks_line(value) { return .None }
+        match name {
+            ":method" => method = std.bytes.to_str(value) ?? return .None,
+            ":path" => path = std.bytes.to_str(value) ?? return .None,
+            ":authority" => push_line(mut lines, "Host", value),
+            ":scheme" | "content-length" | "host" => {}
+            _ => push_line(mut lines, name, value),
+        }
+    }
+    if method.is_empty() || path.contains(" ") || path.is_empty() {
+        return .None
+    }
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("$method $path HTTP/1.1\r\n")
+    wire.push_bytes(lines.view_of())
+    wire.push_str("Content-Length: ${message.body.len()}\r\n\r\n")
+    wire.push_bytes(message.body.view_of())
+    let scanned: u64 = 0
+    match http.next_request(wire.view_of(), mut scanned, wire.len()) {
+        .Whole { req } => .Some(http.Request.from_wire(req, move wire)),
+        _ => .None,
+    }
+}
+
+/// Appends a header line.
+priv fn push_line(mut lines: std.bytes.Bytes, name: str, value: [u8]) {
+    lines.push_str(name)
+    lines.push_str(": ")
+    lines.push_bytes(value)
+    lines.push_str("\r\n")
+}
+
+/// Turns a response into an HTTP/2 message.
+priv fn write_message(move response: http.Response, is_head: bool)
+    -> http.H2Message {
+    let body = response.body.as_bytes()
+    let empty: [u8] = ""
+    let message = http.H2Message.response(
+        response.status,
+        if is_head { empty } else { body },
+    )
+    // A status such as 304 has no length to correct.
+    if is_head && message.headers.len() > 1 {
+        // The length is the one that `GET` would have.
+        let _ = message.headers.pop() ?? http.H2Field.new("", "")
+        let size = "${response.body.len()}"
+        message.headers.push(http.H2Field.new("content-length", size))
+    }
+    if !response.content_type.is_empty() {
+        message.headers.push(http.H2Field.new(
+            "content-type",
+            response.content_type,
+        ))
+    }
+    for line in response.headers.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        let name = std.text.lower(line[0..colon])
+        // These belong to one HTTP/1.1 connection.
+        if name == "connection" || name == "keep-alive" { continue }
+        let value = line[colon + 1..].trim().clone()
+        message.headers.push(http.H2Field.new(name, value))
+    }
+    message
+}
+
+/// Passes the requests of an HTTP/1.1 connection to [[answer_calls]].
+///
+/// `http.Handler` is a pure trait, so it cannot call the application.
+priv struct Relay { priv calls: std.sync.Sink<Call> }
+
+/// Releases a relay.
+priv fn close_relay(move relay: Relay) {
+    let Relay { calls } = move relay
+    calls.release()
+}
+
+impl http.Handler for Relay {
+    fn check_head(
+        mut _h: Relay,
+        _head: http.RequestHead,
+        _rx: [u8],
+        _date: [u8],
+        mut _tx: std.bytes.Bytes,
+    ) -> bool { true }
+
+    fn handle(
+        mut h: Relay,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) {
+        let input = std.bytes.Bytes.with_capacity(rx.len())
+        input.push_bytes(rx)
+        let answers = std.sync.Channel.new<http.Response>(1)
+        let call = Call {
+            request: req,
+            input,
+            answer: answers.sink(),
+        }
+        let response = match move h.calls.send(move call) {
+            .Ok(_) => answers.recv() ?? http.Response.empty(503),
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let Call { answer, .. } = move item
+                answer.release()
+                http.Response.empty(503)
+            }
+        }
+        let _ = std.sync.Channel.into_vec(move answers)
+        let mode: http.BodyMode = if req.head.method is .Head {
+            .HeadOnly
+        } else {
+            .Full
+        }
+        http.write_response(mut tx, move response, date, close, mode)
+    }
+}
+
+/// Runs the application for HTTP/1.1 clients until the calls end.
+priv fn answer_calls(hub: Hub, router: http.Router) needs { http.App } {
+    while (try hub.calls.recv()).ok() is .Some(call) {
+        let Call { request, input, answer } = move call
+        let ready = http.Request.from_wire(request, move input)
+        let response = without_live(http.dispatch(router, mut ready))
+        let _ = answer.send(response)
+        answer.release()
+    }
+}

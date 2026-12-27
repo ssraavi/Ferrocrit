@@ -1,7 +1,7 @@
 # ferro.sqlite
 
 Runs `ferro.orm` querysets on
-[`bsqlite`](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/bsqlite/README.md),
+[`bsqlite`](https://github.com/anomalyco/blood/blob/v0.0.24/pkg/bsqlite/README.md),
 the SQLite engine that Blood's authors wrote in Blood. It reads and writes
 ordinary SQLite 3 files.
 
@@ -54,8 +54,8 @@ Pass `.Write` for a statement that changes data and returns rows.
 
 ## Limits
 
-- There are no transactions across statements. Use `sql.sqlite` with
-  `ferro.orm.OverSql` and `sql.tx` for those.
+- A transaction holds the only writer, so other writes wait for it. Keep
+  transactions short.
 - `bsqlite` is pre-alpha. It has no `WITH RECURSIVE`, `RIGHT` or `FULL` joins,
   `ATTACH`, `EXPLAIN` or loadable extensions, among others. Keep backups.
 - A write that waits for the disk holds up its worker's event loop, unless its

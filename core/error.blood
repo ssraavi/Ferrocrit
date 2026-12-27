@@ -17,6 +17,8 @@ pub struct ApiError {
     pub errors: str = "",
     /// Stable machine-readable code; empty to leave it out.
     pub code: str = "",
+    /// Scheme named by `WWW-Authenticate`; empty to leave that out.
+    pub challenge: str = "",
 }
 
 /// Creates an error with any status.
@@ -143,10 +145,12 @@ pub fn ApiError.to_response(error: ApiError) -> http.Response {
         out.push(std.json.encode(error.code))
     }
     out.push("}")
-    http.Response {
+    let response = http.Response {
         status: error.status,
         content_type: PROBLEM_JSON,
         headers: "",
         body: .Text(out),
     }
+    if error.challenge.is_empty() { return response }
+    response.with_header("WWW-Authenticate", error.challenge)
 }

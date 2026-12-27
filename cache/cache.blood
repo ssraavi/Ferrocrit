@@ -1,0 +1,153 @@
+/// A cache for text and models.
+namespace ferro.cache
+
+/// Keeps text under a key for some time.
+///
+/// A value can disappear at any time, so always be ready to compute it
+/// again.
+pub service Store {
+    /// Returns the value of a key that has not expired.
+    fn read(key: str) -> Option<str>
+    /// Keeps a value.
+    ///
+    /// Args:
+    ///     key: The key; an earlier value is replaced.
+    ///     value: The value.
+    ///     ttl_ms: Milliseconds until it expires; 0 keeps it until the
+    ///         space is needed.
+    fn write(key: str, value: str, ttl_ms: u64)
+    /// Forgets a key.
+    fn remove(key: str)
+    /// Forgets everything.
+    fn clear()
+}
+
+/// Keeps nothing, which switches caching off.
+pub layer Store.None: Store {
+    fn read(_key: str) -> Option<str> { .None }
+    fn write(_key: str, _value: str, _ttl_ms: u64) {}
+    fn remove(_key: str) {}
+    fn clear() {}
+}
+
+/// Locks that share the entries, so that threads rarely wait.
+priv const SHARDS: u64 = 16
+
+/// Creates the table of [[Store.Memory]].
+priv fn new_table(max_entries: u64) -> cache.ShardedCache<str, str>
+    fails { cache.Error } {
+    cache.ShardedCache.new<str, str>(
+        cache.Config { max_entries: std.num.max(max_entries, SHARDS) },
+        SHARDS,
+    )?
+}
+
+/// Releases the table.
+priv fn close_table(move table: cache.ShardedCache<str, str>) {
+    table.close()
+}
+
+/// Keeps values in the memory of the process.
+///
+/// When it is full, the values that were not used for longest go first.
+pub layer Store.Memory(max_entries: u64): Store needs { std.sys.Clock }
+    fails { cache.Error } {
+    let table: cache.ShardedCache<str, str> = new_table(max_entries)?
+    defer close_table(move table)
+
+    fn read(key: str) -> Option<str> {
+        let now = std.sys.Clock.now()
+        table.shard_for_str(key).with { mut shard =>
+            shard.get_at(key, now)
+        }
+    }
+
+    fn write(key: str, value: str, ttl_ms: u64) {
+        let now = std.sys.Clock.now()
+        let ttl = ttl_ms * 1_000_000
+        table.shard_for_str(key).with { mut shard =>
+            let _ = if ttl == 0 {
+                shard.put_at(key.clone(), value.clone(), now)
+            } else {
+                shard.put_with_ttl(key.clone(), value.clone(), ttl, now)
+            }
+        }
+    }
+
+    fn remove(key: str) {
+        table.shard_for_str(key).with { mut shard =>
+            let _ = shard.remove(key)
+        }
+    }
+
+    fn clear() { table.clear() }
+}
+
+/// Reads a model that [[put]] has kept.
+///
+/// Args:
+///     key: The key.
+///
+/// Returns:
+///     The model; `.None` when it is missing, expired or no longer valid
+///     for the type.
+pub fn get<T: ferro.validation.Validate>(key: str) -> Option<T> from {}
+    needs { Store } {
+    let text = Store.read(key) ?? return .None
+    let input = std.json.Value.parse_bytes(text) ?? return .None
+    let ctx = ferro.validation.Context.for_json("cache")
+    let read = try ferro.validation.parse_value<T>(input, mut ctx)
+    match move read {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+/// Keeps a model.
+///
+/// Models with `output:` names cannot be read back; keep their response
+/// text with [[Store.write]] instead.
+///
+/// Args:
+///     key: The key; an earlier value is replaced.
+///     value: The model.
+///     ttl_ms: Milliseconds until it expires; 0 for no limit.
+pub fn put<T: ferro.validation.Validate>(key: str, value: T, ttl_ms: u64)
+    needs { Store } {
+    Store.write(key, ferro.validation.to_json<T>(value), ttl_ms)
+}
+
+test "models come back until they are removed" {
+    provide { std.sys.Host, Store.Memory(100) } {
+        let numbers: Vec<i64> = [1, 2, 3]
+        put("numbers", numbers, 0)
+        assert get<Vec<i64>>("numbers") == .Some(numbers)
+        assert get<str>("numbers") is .None
+        Store.remove("numbers")
+        assert get<Vec<i64>>("numbers") is .None
+    }
+}
+
+test "values expire" {
+    provide { std.sys.Host, Store.Memory(100) } {
+        Store.write("short", "1", 1)
+        Store.write("long", "2", 60_000)
+        let end = std.sys.Clock.now() + 3_000_000
+        while std.sys.Clock.now() < end {}
+        assert Store.read("short") is .None
+        assert Store.read("long") == .Some("2")
+    }
+}
+
+test "the oldest values make room" {
+    provide { std.sys.Host, Store.Memory(16) } {
+        for i in 0..1000 { Store.write("$i", "x", 0) }
+        let kept: u64 = 0
+        for i in 0..1000 {
+            if Store.read("$i") is .Some(_) { kept += 1 }
+        }
+        assert kept > 0 && kept <= 16
+        Store.clear()
+        assert Store.read("999") is .None
+    }
+}

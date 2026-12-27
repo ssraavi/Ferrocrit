@@ -1,0 +1,150 @@
+/// Layers that wrap every request and response.
+///
+/// List them after [[Adapter]]; the last one sees a request first:
+///
+///     provide {
+///         Todos,
+///         ferro.core.Adapter,
+///         ferro.core.Compress(ferro.core.CompressOptions {}),
+///         ferro.core.Cors(options),
+///     } { ferro.core.serve(config)? }
+///
+/// Write your own as a layer of `http.App` that needs `http.App` and ends
+/// with `..` to pass the routes on.
+namespace ferro.core
+
+/// Which other origins may call the API from a browser.
+pub layer Cors(options: http.CorsConfig): http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.cors_preflight(options) is .Some(answer) { return answer }
+        let response = http.App.handle(mut req)
+        req.apply_cors(mut response, options)
+        response
+    }
+    ..
+}
+
+/// Headers sent by [[SecureHeaders]]; an empty one is left out.
+pub struct SecurityPolicy {
+    /// `Content-Security-Policy`. The documentation pages load scripts from
+    /// a CDN, so a strict policy breaks them.
+    pub content: str = "",
+    /// `X-Frame-Options`
+    pub frames: str = "DENY",
+    /// `Referrer-Policy`
+    pub referrer: str = "strict-origin-when-cross-origin",
+    /// `Strict-Transport-Security`; only for sites that always use HTTPS.
+    pub transport: str = "",
+}
+
+/// Adds headers that switch off risky browser behaviour.
+///
+/// A header that the handler has set stays.
+pub layer SecureHeaders(policy: SecurityPolicy): http.App
+    needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let response = http.App.handle(mut req)
+        let headers: Vec<(str, str)> = [
+            ("X-Content-Type-Options", "nosniff"),
+            ("X-Frame-Options", policy.frames.clone()),
+            ("Referrer-Policy", policy.referrer.clone()),
+            ("Content-Security-Policy", policy.content.clone()),
+            ("Strict-Transport-Security", policy.transport.clone()),
+        ]
+        for (name, value) in headers {
+            if value.is_empty() || response.header(name) is .Some(_) {
+                continue
+            }
+            response = response.with_header(name, value)
+        }
+        response
+    }
+    ..
+}
+
+/// Header that names a request in logs.
+pub const REQUEST_ID: str = "X-Request-Id"
+
+/// Longest request id accepted from a client.
+priv const MAX_REQUEST_ID: u64 = 64
+
+/// Answers with the request's `X-Request-Id`, or with a new one.
+///
+/// Ids from clients are used only when they are short and made of letters,
+/// digits, `-` and `_`.
+pub layer RequestIds: http.App needs { http.App, std.sys.Random } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let sent = req.header(REQUEST_ID) ?? ""
+        let id = if is_request_id(sent) { sent } else { new_id() }
+        http.App.handle(mut req).with_header(REQUEST_ID, id)
+    }
+    ..
+}
+
+/// Returns whether a client's request id is safe to repeat.
+priv fn is_request_id(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_REQUEST_ID { return false }
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if !std.text.is_ascii_alnum(byte) && byte != '-' && byte != '_' {
+            return false
+        }
+    }
+    true
+}
+
+/// Creates an id that nobody can guess.
+priv fn new_id() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) ?? return "unknown"
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+/// Hears about every answered request; see [[AccessLog]].
+pub service RequestLog {
+    /// Args:
+    ///     method: HTTP method.
+    ///     path: Path without the query string, which can hold secrets.
+    ///     status: Status of the response.
+    ///     micros: Time that the application took, in microseconds.
+    fn record(method: str, path: str, status: u16, micros: u64)
+}
+
+/// Writes one line per request to standard error.
+pub layer RequestLog.Stderr: RequestLog needs { std.sys.Stdio } {
+    fn record(method: str, path: str, status: u16, micros: u64) {
+        std.sys.Stdio.eprintln("$method $path $status ${micros}us")
+    }
+}
+
+/// Tells the provided [[RequestLog]] about every request.
+pub layer AccessLog: http.App
+    needs { http.App, RequestLog, std.sys.Clock } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.sys.Clock.now()
+        let method = http.method_name(req.method())
+        let path = printable(req.path())
+        let response = http.App.handle(mut req)
+        let micros = (std.sys.Clock.now() - start) / 1000
+        RequestLog.record(method, path, response.status, micros)
+        response
+    }
+    ..
+}
+
+/// Replaces bytes that could forge or break log lines.
+priv fn printable(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let plain = bytes[i] > ' ' && bytes[i] < 0x7F
+        out.push(if plain { bytes[i] } else { '?' })
+    }
+    std.bytes.to_str(out.view_of()) ?? "?"
+}
+
+test "request ids from clients are checked" {
+    assert is_request_id("abc-123_X")
+    assert !is_request_id("")
+    assert !is_request_id("a b")
+    assert !is_request_id("a\r\nSet-Cookie: x")
+}

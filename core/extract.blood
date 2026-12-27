@@ -87,6 +87,11 @@ priv fn query_value(raw: str) -> std.json.Value fails { ApiError } {
             problem.describe(),
         ),
     }
+    pairs_value(pairs)
+}
+
+/// Turns pairs into a JSON object; a repeated key becomes a list.
+priv fn pairs_value(pairs: Vec<(str, str)>) -> std.json.Value {
     let object = std.json.object()
     for i in 0..pairs.len() {
         let key = pairs[i].0
@@ -172,4 +177,30 @@ pub fn text(status: u16, move body: str) -> http.Response {
 ///     The response.
 pub fn json<T: std.Json>(status: u16, value: T) -> http.Response {
     http.Response.json(status, value)
+}
+
+/// Answers with a JSON body, under the names of the output.
+///
+/// Use it for models with `output:` names, and for types that only
+/// `ferro.validation` can write, such as dates, UUIDs and [[Page]].
+///
+/// Args:
+///     status: HTTP status code.
+///     value: The value to encode.
+///
+/// Returns:
+///     The response.
+pub fn reply<T: ferro.validation.Validate>(status: u16, value: T)
+    -> http.Response {
+    json_text(status, ferro.validation.to_json<T>(value))
+}
+
+/// Answers with text that is JSON already.
+priv fn json_text(status: u16, move body: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: JSON,
+        headers: "",
+        body: .Text(body),
+    }
 }

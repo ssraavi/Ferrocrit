@@ -8,22 +8,14 @@ on:
 permissions:
   contents: read
 
-env:
-  BLOOD_VERSION: 0.0.23
-
 jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood
-        run: |
-          curl -fsSLo install.sh \
-            "https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh"
-          sh install.sh --version "$BLOOD_VERSION"
-          rm install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      # Reads the version pinned in workspace.blood.
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.24
       - run: blood check
       - run: blood test
       - run: blood lint
@@ -31,9 +23,13 @@ jobs:
         run: |
           mkdir -p build
           blood build examples.hello_world.main -o build/hello
+          blood build examples.chat.main -o build/chat
+          blood build examples.shop.main -o build/shop
           blood build bench.todo.main -o build/todo
           blood build bench.micro.main -o build/micro
           blood build tests.notes.main -o build/notes
+          blood build tests.databases.main -o build/databases
+      - run: python3 tools/live.py build/chat
       - uses: oven-sh/setup-bun@v2
       - name: Run the Tear models
         working-directory: tests/models

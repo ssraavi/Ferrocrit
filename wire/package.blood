@@ -1,0 +1,6 @@
+/// `ferro.wire`: sockets, message reading and pools shared by the drivers.
+Package {
+    name: "ferro.wire"
+    version: "0.1.0"
+    caps: [.Clock, .Net]
+}

@@ -1,0 +1,111 @@
+/// Transactions that span several statements.
+namespace ferro.orm
+
+/// Runs `body` in a transaction.
+///
+/// Provide [[InTx]] with the number that `body` receives. Everything inside
+/// that uses `Backend` then takes part:
+///
+///     ferro.orm.atomic { tx =>
+///         provide { ferro.orm.InTx(tx) } { transfer(from, to, amount)? }
+///     }?
+///
+/// `transfer` can call `atomic` again. That starts a savepoint, so an inner
+/// failure that is caught undoes only the inner part.
+///
+/// Args:
+///     body: The work; it receives the number of the transaction.
+///
+/// Returns:
+///     What `body` returns, once it is stored. A failure undoes everything.
+@inline
+pub fn atomic<T>(body: (u64) -> T from { body } fails E) -> T
+    needs { Backend } fails { Error, E } {
+    let tx = begin_or_fail()?
+    let stored = false
+    defer {
+        if !stored { let _ = (try Backend.rollback(tx)).ok() }
+    }
+    let out = body(tx)?
+    commit_or_fail(tx)?
+    stored = true
+    out
+}
+
+/// Starts a transaction, for [[atomic]].
+pub fn begin_or_fail() -> u64 needs { Backend } fails { Error } {
+    Backend.begin() catch { problem => fail Error.Database(problem) }
+}
+
+/// Commits a transaction, for [[atomic]].
+pub fn commit_or_fail(tx: u64) needs { Backend } fails { Error } {
+    Backend.commit(tx) catch { problem => fail Error.Database(problem) }
+}
+
+/// Savepoints that one [[InTx]] can start.
+priv const SAVEPOINT_BITS: u64 = 16
+
+/// Runs every statement in a transaction started by [[atomic]].
+///
+/// `begin` starts a savepoint. Scripts are refused, since databases cannot
+/// all undo them.
+pub layer InTx(tx: u64): Backend needs { Backend } {
+    let serial: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn fetch(_access: Access, text: str, params: [sql.Val]) -> Cells
+        fails { sql.Error } {
+        Backend.fetch_in(tx, text, params)?
+    }
+
+    fn execute(text: str, params: [sql.Val]) -> i64 fails { sql.Error } {
+        Backend.execute_in(tx, text, params)?
+    }
+
+    fn insert(text: str, params: [sql.Val]) -> i64 fails { sql.Error } {
+        Backend.insert_in(tx, text, params)?
+    }
+
+    fn script(_text: str) fails { sql.Error } { fail sql.Error.Usage }
+
+    fn begin() -> u64 fails { sql.Error } {
+        let number = serial.fetch_add(1, .Relaxed) + 1
+        // The number of the outer transaction keeps nested names apart.
+        if tx >> (64 - SAVEPOINT_BITS) != 0 || number >> SAVEPOINT_BITS != 0 {
+            fail sql.Error.Usage
+        }
+        let id = (tx << SAVEPOINT_BITS) | number
+        savepoint(tx, "SAVEPOINT ", id)?
+        id
+    }
+
+    fn commit(id: u64) fails { sql.Error } {
+        savepoint(tx, "RELEASE SAVEPOINT ", id)?
+    }
+
+    fn rollback(id: u64) fails { sql.Error } {
+        savepoint(tx, "ROLLBACK TO SAVEPOINT ", id)?
+        savepoint(tx, "RELEASE SAVEPOINT ", id)?
+    }
+
+    fn fetch_in(_id: u64, text: str, params: [sql.Val]) -> Cells
+        fails { sql.Error } {
+        Backend.fetch_in(tx, text, params)?
+    }
+
+    fn execute_in(_id: u64, text: str, params: [sql.Val]) -> i64
+        fails { sql.Error } {
+        Backend.execute_in(tx, text, params)?
+    }
+
+    fn insert_in(_id: u64, text: str, params: [sql.Val]) -> i64
+        fails { sql.Error } {
+        Backend.insert_in(tx, text, params)?
+    }
+    ..
+}
+
+/// Runs one savepoint statement.
+priv fn savepoint(tx: u64, verb: str, id: u64) needs { Backend }
+    fails { sql.Error } {
+    let _ = Backend.execute_in(tx, "${verb}ferro_$id", [])?
+}

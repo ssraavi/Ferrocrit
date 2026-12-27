@@ -1,0 +1,70 @@
+/// Transactions that hold the writer over several statements.
+///
+/// A transaction waits for its turn like any other writer and keeps it until
+/// it ends. Others that wait too long meanwhile fail with `Busy`.
+namespace ferro.sqlite
+
+/// Starts a transaction once the writer is free.
+///
+/// Returns:
+///     The number of the transaction.
+priv fn begin_tx(store: Store) -> u64 needs { std.sys.Clock, std.sys.Fs }
+    fails { sql.Error } {
+    take_turn(store)?
+    let started = on_writer(store, "BEGIN IMMEDIATE", [])
+    if started is .Err(problem) {
+        hand_over(store)
+        fail problem
+    }
+    let tx = store.last_tx.fetch_add(1, .AcqRel) + 1
+    store.open_tx.store(tx, .Release)
+    tx
+}
+
+/// Fails unless `tx` is the running transaction.
+priv fn check_tx(store: Store, tx: u64) fails { sql.Error } {
+    if tx == 0 || store.open_tx.load(.Acquire) != tx {
+        fail sql.Error.Transaction
+    }
+}
+
+/// Runs a statement in a transaction.
+priv fn write_tx(store: Store, tx: u64, text: str, params: [sql.Val])
+    -> Written needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    check_tx(store, tx)?
+    let result = on_writer(store, text, params)
+    result?
+}
+
+/// Commits a transaction. When that fails, it still has to be rolled back.
+priv fn commit_tx(store: Store, tx: u64)
+    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let _ = write_tx(store, tx, "COMMIT", [])?
+    end_tx(store)
+}
+
+/// Undoes a transaction and frees the writer, even if undoing fails.
+priv fn rollback_tx(store: Store, tx: u64)
+    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    check_tx(store, tx)?
+    let undone = on_writer(store, "ROLLBACK", [])
+    if undone is .Err(_) {
+        // Closing the connection undoes what it has not committed. A
+        // database in memory would be lost with it, so that one stays.
+        store.writer.with { mut slot =>
+            let broken = slot.len_linear() > 0
+                && slot[0].db.is_in_transaction()
+            if broken && !store.path.is_empty() {
+                empty_connection(mut slot)
+            }
+        }
+    }
+    end_tx(store)
+    let _ = undone?
+}
+
+/// Lets the next writer have its turn.
+priv fn end_tx(store: Store) {
+    store.open_tx.store(0, .Release)
+    hand_over(store)
+}

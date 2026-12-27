@@ -2,7 +2,8 @@
 ///
 /// Each worker owns a listener on the same port and the kernel spreads
 /// connections.
-/// Next to each worker, a few threads run the handlers of blocking routes.
+/// Next to each worker, a few threads run the handlers of blocking routes,
+/// and with [[serve_live]] one more serves WebSockets.
 namespace ferro.core
 
 /// Largest accepted request body: 2 MiB.
@@ -17,6 +18,22 @@ pub enum ServeError {
     Io(std.sys.IoError),
     /// Two routes match the same requests.
     Routes(http.RouteConflict),
+    /// The certificate or its key cannot be used.
+    Certificate(tls.ServerConfigError),
+    /// [[App.on_start]] failed.
+    Start(ApiError),
+}
+
+/// Explains the error in one line, for a log or the terminal.
+pub fn ServeError.describe(error: ServeError) -> str {
+    match error {
+        .Io(problem) => "Input or output failed: ${std.text.show(problem)}",
+        .Routes(problem) => "Routes collide: ${std.text.show(problem)}",
+        .Certificate(problem) => {
+            "The certificate is not usable: ${std.text.show(problem)}"
+        }
+        .Start(problem) => "The start failed: ${problem.detail}",
+    }
 }
 
 /// Where and how to serve.
@@ -32,10 +49,42 @@ pub struct ServeConfig {
     pub blocking_threads: u64 = 16,
 }
 
+/// What [[serve_live]] adds to a server.
+pub struct LiveConfig {
+    /// Threads that run the jobs of the provided [[Jobs]].
+    pub job_threads: u64 = 1,
+    /// Serves over HTTPS when it is set, like [[serve_tls]].
+    pub certificate: Option<Certificate> = .None,
+}
+
+/// What a worker needs to know.
+priv struct Setup {
+    priv config: ServeConfig,
+    /// How many workers share the port.
+    priv workers: u64,
+    priv certificate: Option<Certificate>,
+    /// Whether to accept WebSockets and event streams.
+    priv live: bool,
+    priv job_threads: u64,
+}
+
+/// Creates a setup without extras.
+priv fn plain_setup(config: ServeConfig, move cert: Option<Certificate>)
+    -> Setup {
+    Setup {
+        config,
+        workers: 0,
+        certificate: cert,
+        live: false,
+        job_threads: 0,
+    }
+}
+
 /// Serves the provided application until SIGINT or SIGTERM.
 ///
 /// Requests in flight get five seconds to finish. When one worker fails,
-/// the others stop too.
+/// the others stop too. WebSockets, event streams and background jobs need
+/// [[serve_live]].
 ///
 /// Args:
 ///     config: Address, port and worker count.
@@ -44,18 +93,104 @@ pub struct ServeConfig {
 ///     Nothing after a clean stop; fails with the first worker's error.
 pub fn serve(config: ServeConfig)
     needs {
+        App,
         http.App,
         std.sys.Clock,
         std.sys.Net,
         std.sys.Poll,
+        std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
     }
     fails { ServeError } {
-    let workers = if config.workers == 0 {
-        std.tasks.Tasks.width()
-    } else {
-        config.workers
+    provide { Jobs.None, Topics.None } {
+        run_server(plain_setup(config, .None))?
+    }
+}
+
+/// Serves like [[serve]], with live connections and background jobs.
+///
+/// Each worker gets one more thread, for its WebSockets.
+///
+/// Args:
+///     config: Address, port and worker count.
+///     extras: Job threads and an optional certificate.
+///
+/// Returns:
+///     Nothing after a clean stop. Queued jobs are finished first.
+pub fn serve_live(config: ServeConfig, extras: LiveConfig)
+    needs {
+        App,
+        Jobs,
+        Topics,
+        http.App,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Signals,
+        std.tasks.Tasks,
+    }
+    fails { ServeError } {
+    run_server(Setup {
+        config,
+        workers: 0,
+        certificate: extras.certificate.clone(),
+        live: true,
+        job_threads: extras.job_threads,
+    })?
+}
+
+/// Serves like [[serve]], over HTTPS with TLS 1.3 and HTTP/1.1.
+///
+/// WebSockets answer with 501 here, because `pkg/http` cannot hand over an
+/// encrypted connection; put a proxy in front for those. For HTTP/2 use
+/// [[serve_http2]].
+///
+/// Args:
+///     config: Address, port and worker count.
+///     certificate: The certificate of the server.
+///
+/// Returns:
+///     Nothing after a clean stop.
+pub fn serve_tls(config: ServeConfig, certificate: Certificate)
+    needs {
+        App,
+        http.App,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Signals,
+        std.tasks.Tasks,
+    }
+    fails { ServeError } {
+    provide { Jobs.None, Topics.None } {
+        run_server(plain_setup(config, .Some(certificate.clone())))?
+    }
+}
+
+/// Runs the workers between the start and the end of the application.
+priv fn run_server(plan: Setup)
+    needs {
+        App,
+        Jobs,
+        Topics,
+        http.App,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Signals,
+        std.tasks.Tasks,
+    }
+    fails { ServeError } {
+    let setup = plan.clone()
+    setup.workers = plan.config.workers
+    if setup.workers == 0 { setup.workers = std.tasks.Tasks.width() }
+    if setup.certificate is .Some(certificate) {
+        // A bad certificate is reported before anything starts.
+        open_certificate(certificate, ["http/1.1"])?.close()
     }
     // Opened before any thread starts: threads inherit the blocked signals,
     // and a signal reaching one that has not blocked it ends the process.
@@ -63,41 +198,47 @@ pub fn serve(config: ServeConfig)
         problem => fail ServeError.Io(problem),
     }
     defer signals.close() ?? ()
+    App.on_start() catch { problem => fail ServeError.Start(problem) }
     let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-    run_group(config, workers, workers, signals, stopping)?
+    let end = scope {
+        let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..setup.job_threads {
+            jobs.push_linear(fork { run_jobs() })
+        }
+        let end = try run_group(setup, setup.workers, signals, stopping)
+        Jobs.close()
+        for thread in move jobs { thread.join_ok() }
+        end
+    }
+    App.on_stop()
+    end?
 }
 
 /// Runs `remaining` workers: one here and the others in forked tasks.
 priv fn run_group(
-    config: ServeConfig,
-    workers: u64,
+    setup: Setup,
     remaining: u64,
     signals: std.sys.SignalWatcher,
     stopping: std.sync.Atomic<bool>,
 )
     needs {
+        App,
+        Topics,
         http.App,
         std.sys.Clock,
         std.sys.Net,
         std.sys.Poll,
+        std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
     }
     fails { ServeError } {
     if remaining <= 1 {
-        return run_worker(config, workers, .Some(signals), stopping)?
+        return run_worker(setup, .Some(signals), stopping)?
     }
     scope {
-        let task = fork {
-            run_worker(config, workers, .None, stopping)?
-        }
-        let group = try run_group(
-            config,
-            workers,
-            remaining - 1,
-            signals,
-            stopping,
-        )
+        let task = fork { run_worker(setup, .None, stopping)? }
+        let group = try run_group(setup, remaining - 1, signals, stopping)
         stopping.store(true, .Release)
         let worker = std.tasks.Task.join(move task)
         if group is .Err(problem) { fail problem }
@@ -115,89 +256,103 @@ priv layer StopTicker(stopping: std.sync.Atomic<bool>): http.Ticker {
 /// Runs one worker until `stopping` is set, and sets it when serving fails.
 ///
 /// Args:
-///     config: Where and how to serve.
-///     workers: How many workers share the port.
+///     setup: Where and how to serve.
 ///     signals: SIGINT and SIGTERM, for the one worker that watches them.
 ///     stopping: Set when every worker has to stop.
 priv fn run_worker(
-    config: ServeConfig,
-    workers: u64,
+    setup: Setup,
     signals: Option<view std.sys.SignalWatcher>,
     stopping: std.sync.Atomic<bool>,
 )
     needs {
+        App,
+        Topics,
         http.App,
         std.sys.Clock,
         std.sys.Net,
         std.sys.Poll,
+        std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
     }
     fails { ServeError } {
     let end = provide {
         StopTicker(stopping),
-        http.SseHub.None,
         http.WorkerLane.None,
         http.PipeLane.None,
     } {
-        if config.blocking_threads == 0 {
-            try run_loop(config, workers, signals)
+        if setup.live {
+            try run_with_sockets(setup, signals)
         } else {
-            let pool = new_pool()
-            let end = try run_with_threads(
-                config,
-                workers,
-                signals,
-                pool,
-            )
-            close_pool(move pool)
-            end
+            provide { http.SseHub.None } {
+                try run_with_pool(setup, signals, .None)
+            }
         }
     }
     if end is .Err(_) { stopping.store(true, .Release) }
     end?
 }
 
-/// Runs an event loop next to its blocking threads.
-priv fn run_with_threads(
-    config: ServeConfig,
-    workers: u64,
+/// Runs an event loop next to the thread of its live connections.
+priv fn run_with_sockets(
+    setup: Setup,
     signals: Option<view std.sys.SignalWatcher>,
-    pool: BlockingPool,
 )
     needs {
+        App,
+        Topics,
         http.App,
         http.PipeLane,
-        http.SseHub,
         http.Ticker,
+        http.WorkerLane,
         std.sys.Clock,
         std.sys.Net,
         std.sys.Poll,
+        std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
     }
     fails { ServeError } {
-    let end = scope {
-        let threads =
-            Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..config.blocking_threads {
-            threads.push_linear(fork { run_thread(pool) })
+    let hub = http.SseHubConfig { max_topics: MAX_TOPICS }
+    let end = try {
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(WAKER)?
+        let worker = Topics.join(waker.share())
+        defer Topics.leave(worker)
+        let desk = new_desk(move waker)
+        defer close_desk(move desk)
+        // A poller reaches another thread only through a channel.
+        let hand_over = std.sync.Channel.new<std.sys.Poller>(1)
+        defer close_pollers(move hand_over)
+        let _ = hand_over.send(move poller)
+        provide { http.SseHub.Memory(hub) } {
+            scope {
+                let live = fork { run_live(desk, hand_over, worker) }
+                let end = try run_with_pool(setup, signals, .Some(desk))
+                stop_desk(desk)
+                live.join_ok()
+                end
+            }
         }
-        let end = provide { BlockingLane(pool) } {
-            try run_loop(config, workers, signals)
-        }
-        pool.inbox.close()
-        for thread in move threads { thread.join_ok() }
-        end
+    } catch {
+        problem => .Err(ServeError.Io(problem)),
     }
     end?
 }
 
-/// Runs an event loop until its ticker or a signal stops it.
-priv fn run_loop(
-    config: ServeConfig,
-    workers: u64,
+/// Closes the poller that no thread took.
+priv fn close_pollers(move pollers: std.sync.Channel<std.sys.Poller>)
+    needs { std.sys.Poll } {
+    for poller in move std.sync.Channel.into_vec(move pollers) {
+        std.sys.Poll.close(mut poller) ?? ()
+    }
+}
+
+/// Runs an event loop, with threads for blocking routes if there are any.
+priv fn run_with_pool(
+    setup: Setup,
     signals: Option<view std.sys.SignalWatcher>,
+    desk: Option<view Desk>,
 )
     needs {
         http.App,
@@ -208,19 +363,83 @@ priv fn run_loop(
         std.sys.Clock,
         std.sys.Net,
         std.sys.Poll,
+        std.sys.Random,
+        std.sys.Signals,
+        std.tasks.Tasks,
+    }
+    fails { ServeError } {
+    if setup.config.blocking_threads == 0 {
+        return run_loop(setup, signals, desk)?
+    }
+    let pool = new_pool()
+    let end = try run_with_threads(setup, signals, desk, pool)
+    close_pool(move pool)
+    end?
+}
+
+/// Runs an event loop next to its blocking threads.
+priv fn run_with_threads(
+    setup: Setup,
+    signals: Option<view std.sys.SignalWatcher>,
+    desk: Option<view Desk>,
+    pool: BlockingPool,
+)
+    needs {
+        http.App,
+        http.PipeLane,
+        http.SseHub,
+        http.Ticker,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Signals,
+        std.tasks.Tasks,
+    }
+    fails { ServeError } {
+    let end = scope {
+        let threads =
+            Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..setup.config.blocking_threads {
+            threads.push_linear(fork { run_thread(pool) })
+        }
+        let end = provide { BlockingLane(pool) } {
+            try run_loop(setup, signals, desk)
+        }
+        pool.inbox.close()
+        for thread in move threads { thread.join_ok() }
+        end
+    }
+    end?
+}
+
+/// Runs an event loop until its ticker or a signal stops it.
+priv fn run_loop(
+    setup: Setup,
+    signals: Option<view std.sys.SignalWatcher>,
+    desk: Option<view Desk>,
+)
+    needs {
+        http.App,
+        http.PipeLane,
+        http.SseHub,
+        http.Ticker,
+        http.WorkerLane,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
         std.sys.Signals,
     }
     fails { ServeError } {
+    if setup.certificate is .Some(certificate) {
+        let identity = open_certificate(certificate, ["http/1.1"])?
+        return run_encrypted(setup, signals, desk, move identity)?
+    }
     try {
-        let (server, handle) = http.BoundServer.bind(http.ServerConfig {
-            addr: config.addr,
-            port: config.port,
-            reuseport: workers > 1,
-            config: http.Config { max_body: MAX_BODY },
-            tick_ms: .Some(STOP_POLL_MS),
-        })?
+        let (server, handle) = http.BoundServer.bind(listen_on(setup))?
         defer handle.release()
-        provide { Site } {
+        provide { Site(desk) } {
             match signals {
                 .Some(watcher) => server.run_on_signals(watcher)?,
                 .None => server.run()?,
@@ -231,5 +450,63 @@ priv fn run_loop(
             fail ServeError.Io(std.sys.IoError { path, kind })
         }
         problem => fail ServeError.Routes(problem),
+    }
+}
+
+/// Runs an event loop like [[run_loop]], over TLS.
+priv fn run_encrypted(
+    setup: Setup,
+    signals: Option<view std.sys.SignalWatcher>,
+    desk: Option<view Desk>,
+    move identity: tls.TlsServer,
+)
+    needs {
+        http.App,
+        http.PipeLane,
+        http.SseHub,
+        http.Ticker,
+        http.WorkerLane,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.Signals,
+    }
+    fails { ServeError } {
+    match move (try http.BoundServer.bind(listen_on(setup))) {
+        .Err(problem) => {
+            identity.close()
+            fail ServeError.Io(problem)
+        }
+        .Ok((server, handle)) => {
+            defer handle.release()
+            try {
+                provide { Site(desk) } {
+                    match signals {
+                        .Some(watcher) => server.run_tls_on_signals(
+                            move identity,
+                            watcher,
+                        )?,
+                        .None => server.run_tls(move identity)?,
+                    }
+                }
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    fail ServeError.Io(std.sys.IoError { path, kind })
+                }
+                problem => fail ServeError.Routes(problem),
+            }
+        }
+    }
+}
+
+/// Describes the listener of a worker.
+priv fn listen_on(setup: Setup) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: setup.config.addr,
+        port: setup.config.port,
+        reuseport: setup.workers > 1,
+        config: http.Config { max_body: MAX_BODY },
+        tick_ms: .Some(STOP_POLL_MS),
     }
 }

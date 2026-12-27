@@ -1,0 +1,217 @@
+/// WebSocket connections as the application sees them.
+namespace ferro.core
+
+/// Marks a response that turns into a WebSocket; it holds the state.
+priv const SOCKET_MARK: str = "Ferrocrit-Socket"
+
+/// Marks a response that turns into an event stream; it holds the topics.
+priv const STREAM_MARK: str = "Ferrocrit-Stream"
+
+/// Media type of server-sent events.
+priv const EVENT_STREAM: str = "text/event-stream"
+
+/// Something that happened on a WebSocket.
+@derive(Eq, Show)
+pub enum SocketEvent {
+    Opened,
+    Text(str),
+    Binary(Vec<u8>),
+    /// The connection is gone; messages are not sent any more.
+    Closed,
+}
+
+/// An open WebSocket.
+pub struct Socket {
+    /// Number of the route that accepted it.
+    pub route: u32,
+    /// The state given to [[accept_socket]]; the application may change it.
+    pub state: str,
+    /// Frames to send; the ones before `sent` are gone.
+    priv output: std.bytes.Bytes,
+    priv sent: u64,
+    priv topics: Vec<str>,
+    /// Topics joined (true) or left since the last event.
+    priv changes: Vec<(str, bool)>,
+    priv closing: bool,
+}
+
+/// Creates a socket whose handshake is done.
+priv fn new_socket(route: u32, state: str) -> Socket {
+    Socket {
+        route,
+        state: state.clone(),
+        output: std.bytes.Bytes.new(),
+        sent: 0,
+        topics: [],
+        changes: [],
+        closing: false,
+    }
+}
+
+/// Appends one frame.
+priv fn push_frame(mut socket: Socket, opcode: u8, payload: [u8]) {
+    if socket.closing { return }
+    http.ws_encode_frame_into(
+        mut socket.output,
+        true,
+        opcode,
+        payload,
+        .None,
+    )
+}
+
+/// Sends a text message.
+pub fn Socket.send(mut socket: Socket, text: str) {
+    push_frame(mut socket, http.WS_OPCODE_TEXT, text)
+}
+
+/// Sends a binary message.
+pub fn Socket.send_bytes(mut socket: Socket, data: [u8]) {
+    push_frame(mut socket, http.WS_OPCODE_BINARY, data)
+}
+
+/// Closes the connection once everything has been sent.
+///
+/// Args:
+///     socket: The socket.
+///     code: A status code of RFC 6455, such as 1000 for a normal end.
+///     reason: Explanation for the client, cut after 123 bytes.
+pub fn Socket.close(mut socket: Socket, code: u16, reason: str) {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    let end = std.num.min(reason.len(), 123)
+    while !std.text.is_char_boundary(reason, end) { end -= 1 }
+    payload.push_str(reason[0..end])
+    push_frame(mut socket, http.WS_OPCODE_CLOSE, payload.view_of())
+    socket.closing = true
+}
+
+/// Sends the data of a topic's events to the client as text messages.
+pub fn Socket.subscribe(mut socket: Socket, topic: str) {
+    if socket.topics.contains(topic) { return }
+    socket.topics.push(topic.clone())
+    socket.changes.push((topic.clone(), true))
+}
+
+/// Stops sending the events of a topic.
+pub fn Socket.unsubscribe(mut socket: Socket, topic: str) {
+    let kept: Vec<str> = []
+    for known in socket.topics {
+        if known != topic { kept.push(known.clone()) }
+    }
+    if kept.len() == socket.topics.len() { return }
+    socket.topics = kept
+    socket.changes.push((topic.clone(), false))
+}
+
+/// Returns whether a comma-separated header contains a word.
+priv fn header_has(req: http.Request, name: str, word: str) -> bool {
+    let value = req.header(name) ?? return false
+    for part in value.split(",") {
+        if part.trim().eq_ignore_ascii_case(word) { return true }
+    }
+    false
+}
+
+/// Returns whether a text is a key of the handshake: 16 bytes in base64.
+priv fn is_socket_key(key: str) -> bool {
+    let bytes = std.enc.base64_decode_vec(key, .Standard) ?? return false
+    bytes.len() == 16
+}
+
+/// Returns whether a browser page of another site sent the request.
+///
+/// Args:
+///     req: The request.
+///     origins: Origins that are allowed besides the request's own host.
+priv fn is_foreign(req: http.Request, origins: [str]) -> bool {
+    // Only browsers send an origin.
+    let origin = req.header("Origin") ?? return false
+    for allowed in origins {
+        if origin == allowed { return false }
+    }
+    let host = req.header("Host") ?? return true
+    origin != "http://$host" && origin != "https://$host"
+}
+
+/// Accepts a WebSocket; return the result from a `GET` handler.
+///
+/// The connection then belongs to [[App.on_socket]], and needs
+/// [[serve_live]]. The route must not be [[Route.blocking]].
+///
+/// Args:
+///     req: The request.
+///     state: Text kept with the socket, such as the id of the user.
+///     origins: Browser origins to accept besides the API's own host, such
+///         as `"https://app.example.com"`.
+///
+/// Returns:
+///     The response; fails with 426 for another kind of request, and with
+///     403 for a page of another site.
+pub fn accept_socket(req: http.Request, state: str, origins: [str])
+    -> http.Response fails { ApiError } {
+    let key = req.header("Sec-WebSocket-Key") ?? ""
+    let wanted = header_has(req, "Connection", "upgrade")
+        && header_has(req, "Upgrade", "websocket")
+        && req.header("Sec-WebSocket-Version") == .Some("13")
+    if !wanted || !is_socket_key(key) {
+        fail ApiError.new(426, "This address expects a WebSocket.")
+    }
+    if is_foreign(req, origins) {
+        fail ApiError.forbidden("This origin is not allowed.")
+    }
+    let accept = http.websocket_accept_key(key)
+    let kept = std.enc.base64_str(state, .UrlNoPad)
+    http.Response.empty(101)
+        .with_header("Upgrade", "websocket")
+        .with_header("Connection", "Upgrade")
+        .with_header("Sec-WebSocket-Accept", accept)
+        .with_header(SOCKET_MARK, "s$kept")
+}
+
+/// Answers with server-sent events; return the result from a `GET` handler.
+///
+/// The stream stays open and passes on what is published to its topics. It
+/// needs [[serve_live]] and [[Topics.Memory]]. The route must not be
+/// [[Route.blocking]].
+///
+/// Args:
+///     topics: Topics to follow.
+///     first: Events to send at once, such as the ones missed since the
+///         `Last-Event-ID` header.
+///
+/// Returns:
+///     The response.
+pub fn event_stream(topics: [str], first: Vec<Event>) -> http.Response {
+    let list: Vec<str> = []
+    for topic in topics { list.push(topic.clone()) }
+    let names = std.enc.base64_str(std.json.encode(list), .UrlNoPad)
+    http.Response {
+        status: 200,
+        content_type: EVENT_STREAM,
+        headers: "",
+        body: .Text(std.json.encode(first)),
+    }.with_header(STREAM_MARK, names)
+}
+
+test "frames are written until a socket closes" {
+    let socket = new_socket(0, "")
+    socket.send("hi")
+    socket.close(1000, "bye")
+    socket.send("late")
+    let expected: Vec<u8> = [
+        0x81, 2, 104, 105, 0x88, 5, 0x03, 0xE8, 98, 121, 101,
+    ]
+    assert socket.output.view_of() == expected.view_of()
+}
+
+test "subscriptions are kept once" {
+    let socket = new_socket(0, "")
+    socket.subscribe("a")
+    socket.subscribe("a")
+    socket.subscribe("b")
+    socket.unsubscribe("a")
+    socket.unsubscribe("c")
+    assert socket.topics == ["b"]
+    assert socket.changes == [("a", true), ("b", true), ("a", false)]
+}

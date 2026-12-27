@@ -86,6 +86,28 @@ pub fn QuerySet.offset<M>(move set: QuerySet<M>, count: u64) -> QuerySet<M> {
     set
 }
 
+/// Locks the fetched rows until the transaction ends; use [[atomic]].
+///
+/// SQLite ignores it, as its transactions already exclude other writers.
+pub fn QuerySet.for_update<M>(
+    move set: QuerySet<M>,
+    contention: Contention = Contention.Wait,
+) -> QuerySet<M> {
+    set.plan.lock = .Update
+    set.plan.contention = contention
+    set
+}
+
+/// Keeps others from changing the fetched rows until the transaction ends.
+pub fn QuerySet.for_share<M>(
+    move set: QuerySet<M>,
+    contention: Contention = Contention.Wait,
+) -> QuerySet<M> {
+    set.plan.lock = .Share
+    set.plan.contention = contention
+    set
+}
+
 /// Removes duplicate rows.
 pub fn QuerySet.distinct<M>(move set: QuerySet<M>) -> QuerySet<M> {
     set.plan.distinct = true
@@ -100,6 +122,14 @@ priv fn decode_all<M: Model>(move cells: Cells) -> Vec<M> from {}
     rows
 }
 
+/// Runs a `SELECT`; one that locks rows runs where writes do.
+priv fn fetch_plan(plan: Plan) -> Cells needs { Backend }
+    fails { sql.Error } {
+    let query = compile_select(plan, Backend.dialect())?
+    let access: Access = if plan.lock is .None { .Read } else { .Write }
+    Backend.fetch(access, query.text, query.params.view_of())?
+}
+
 /// Fetches every matching row.
 ///
 /// Args:
@@ -110,9 +140,7 @@ priv fn decode_all<M: Model>(move cells: Cells) -> Vec<M> from {}
 pub fn QuerySet.all<M: Model>(set: QuerySet<M>) -> Vec<M> from {}
     needs { Backend } fails { Error } {
     try {
-        let query = compile_select(set.plan, Backend.dialect())?
-        let params = query.params.view_of()
-        decode_all<M>(Backend.fetch(.Read, query.text, params)?)?
+        decode_all<M>(fetch_plan(set.plan)?)?
     } catch {
         problem => fail Error.Database(problem),
     }
@@ -183,19 +211,60 @@ pub fn QuerySet.exists<M: Model>(move set: QuerySet<M>) -> bool
 ///     The stored row, with its generated key and defaults.
 pub fn QuerySet.create<M: Model>(set: QuerySet<M>, object: M) -> M
     from {} needs { Backend } fails { Error } {
+    let values = Model.values(object)
+    let stored: Option<M> = .None
     try {
-        let query = compile_insert(
-            set.plan.table,
-            Model.values(object).view_of(),
-            set.plan.columns.view_of(),
-            Backend.dialect(),
-        )?
-        let params = query.params.view_of()
-        let cells = Backend.fetch(.Write, query.text, params)?
-        Model.decode<M>(mut cells)?
+        let _ = observed(set.plan.table, .Create, values.view_of(), { =>
+            stored = .Some(insert_one<M>(object, values)?)
+            1
+        })?
     } catch {
         problem => fail Error.Database(problem),
     }
+    match move stored {
+        .Some(row) => row,
+        .None => fail Error.DoesNotExist,
+    }
+}
+
+/// Inserts one row and reads it back.
+priv fn insert_one<M: Model>(object: M, values: Vec<Assignment>) -> M
+    from {} needs { Backend } fails { sql.Error } {
+    let dialect = Backend.dialect()
+    let columns = column_names<M>()
+    let table = Model.table<M>()
+    let query = compile_insert(
+        table,
+        values.view_of(),
+        columns.view_of(),
+        dialect,
+    )?
+    let params = query.params.view_of()
+    if dialect.caps().has_returning {
+        let cells = Backend.fetch(.Write, query.text, params)?
+        return Model.decode<M>(mut cells)?
+    }
+    let generated = Backend.insert(query.text, params)?
+    let key = if has_generated_key<M>() {
+        Expr.Value(.Int(generated))
+    } else {
+        Model.key_of<M>(object)
+    }
+    let plan = Plan.from_table(table)
+    plan.columns = columns
+    plan.filters = [Expr.binary(col(Model.key<M>()), .Eq, key)]
+    let again = compile_select(plan, dialect)?
+    // The writing connection sees the row before any replica does.
+    let cells = Backend.fetch(.Write, again.text, again.params.view_of())?
+    Model.decode<M>(mut cells)?
+}
+
+/// Returns whether the database generates the primary key.
+priv fn has_generated_key<M: Model>() -> bool from {} {
+    for column in Model.columns<M>() {
+        if column.flags & IS_AUTO != 0 { return true }
+    }
+    false
 }
 
 /// Changes every matching row.
@@ -212,7 +281,9 @@ pub fn QuerySet.update<M: Model>(set: QuerySet<M>, values: Vec<Assignment>)
         let key = Model.key<M>()
         let dialect = Backend.dialect()
         let query = compile_update(set.plan, key, values.view_of(), dialect)?
-        Backend.execute(query.text, query.params.view_of())?
+        observed(set.plan.table, .Update, values.view_of(), { =>
+            Backend.execute(query.text, query.params.view_of())?
+        })?
     } catch {
         problem => fail Error.Database(problem),
     }
@@ -227,7 +298,9 @@ pub fn QuerySet.delete<M: Model>(set: QuerySet<M>) -> i64 from {}
             Model.key<M>(),
             Backend.dialect(),
         )?
-        Backend.execute(query.text, query.params.view_of())?
+        observed(set.plan.table, .Delete, [], { =>
+            Backend.execute(query.text, query.params.view_of())?
+        })?
     } catch {
         problem => fail Error.Database(problem),
     }

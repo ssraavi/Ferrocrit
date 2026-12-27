@@ -3,10 +3,17 @@ namespace ferro.validation
 
 /// Header and field settings of `@derive(ferro.validation.Validate)`.
 ///
-/// `alias` and the constraints apply to fields; `strict`, `extra_forbid`
-/// and the `str_` transforms apply to the model.
+/// `alias`, `output` and the constraints apply to fields; `strict`,
+/// `extra_forbid` and the `str_` transforms apply to the model.
+///
+/// `check: function` works on both. The function is
+/// `fn(value: T, mut ctx: Context)`, where `T` is the field's type or the
+/// model, and reports problems with [[Context.error]].
 pub struct ValidateAttrs {
+    /// Key accepted in the input besides the field's name.
     pub alias: str = "",
+    /// Key written to the output instead of the field's name.
+    pub output: str = "",
     pub min_length: i64 = 0,
     pub max_length: i64 = 0,
     pub gt: i64 = 0,
@@ -15,6 +22,11 @@ pub struct ValidateAttrs {
     pub le: i64 = 0,
     pub multiple_of: i64 = 0,
     pub email: bool = false,
+    /// Accepts only absolute `http` and `https` URLs.
+    pub url: bool = false,
+    /// Regular expression that has to match somewhere in the text. Write
+    /// `^` and `$` to match all of it. It is compiled at build time.
+    pub pattern: str = "",
     pub strict: bool = false,
     pub extra_forbid: bool = false,
     pub str_strip_whitespace: bool = false,
@@ -28,24 +40,39 @@ pub struct ValidateAttrs {
 @deriver(
     ferro.validation.derive_validate,
     attrs: ferro.validation.ValidateAttrs,
+    outputs: ["default", "const {T}_PATTERNS"],
     uses: [
         std.Option,
+        std.Vec,
+        ferro.validation.close_object,
+        ferro.validation.compile_pattern,
         ferro.validation.FieldSpec,
         ferro.validation.ModelConfig,
+        ferro.validation.check_pattern,
         ferro.validation.describe_field,
         ferro.validation.enter_model,
+        ferro.validation.enter_sent,
         ferro.validation.leave_model,
+        ferro.validation.leave_sent,
         ferro.validation.model_schema,
         ferro.validation.read_field,
         ferro.validation.read_present,
         ferro.validation.replace_default,
         ferro.validation.take,
+        ferro.validation.write_member,
+        regex.Matcher,
     ],
 )
 pub trait Validate {
     /// Decodes `input`, recording every problem in `ctx`.
     fn read(input: std.json.Value, mut ctx: Context) -> Self from {}
         fails { Invalid }
+    /// Appends the value as JSON, under the names of the output.
+    fn write(value: Self, mut out: str)
+    /// Reports problems that only the decoded value shows.
+    ///
+    /// The attribute `check: function` replaces it for a field or a model.
+    fn check(value: Self, mut ctx: Context)
     /// Returns the type's JSON Schema, registering named models.
     fn schema(mut registry: SchemaRegistry) -> str
     /// Adds a model's properties to `shape`; other types add none.
@@ -223,6 +250,10 @@ impl Validate for i8 {
     fn read(input: std.json.Value, mut ctx: Context) -> i8 fails { Invalid } {
         read_signed(input, mut ctx, -128, 127)?.to_i8()
     }
+    fn write(value: i8, mut out: str) {
+        out.push_i64(value.to_i64())
+    }
+    fn check(value: i8, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         r#"{"type":"integer","format":"int8"}"#
     }
@@ -233,6 +264,10 @@ impl Validate for i16 {
     fn read(input: std.json.Value, mut ctx: Context) -> i16 fails { Invalid } {
         read_signed(input, mut ctx, -32_768, 32_767)?.to_i16()
     }
+    fn write(value: i16, mut out: str) {
+        out.push_i64(value.to_i64())
+    }
+    fn check(value: i16, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         r#"{"type":"integer","format":"int16"}"#
     }
@@ -243,6 +278,10 @@ impl Validate for i32 {
     fn read(input: std.json.Value, mut ctx: Context) -> i32 fails { Invalid } {
         read_signed(input, mut ctx, -2_147_483_648, 2_147_483_647)?.to_i32()
     }
+    fn write(value: i32, mut out: str) {
+        out.push_i64(value.to_i64())
+    }
+    fn check(value: i32, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         r#"{"type":"integer","format":"int32"}"#
     }
@@ -253,6 +292,10 @@ impl Validate for i64 {
     fn read(input: std.json.Value, mut ctx: Context) -> i64 fails { Invalid } {
         read_signed(input, mut ctx, std.i64.MIN, std.i64.MAX)?
     }
+    fn write(value: i64, mut out: str) {
+        out.push_i64(value)
+    }
+    fn check(value: i64, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         r#"{"type":"integer","format":"int64"}"#
     }
@@ -263,6 +306,10 @@ impl Validate for u8 {
     fn read(input: std.json.Value, mut ctx: Context) -> u8 fails { Invalid } {
         read_unsigned(input, mut ctx, 255)?.to_u8()
     }
+    fn write(value: u8, mut out: str) {
+        out.push_u64(value.to_u64())
+    }
+    fn check(value: u8, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         r#"{"type":"integer","minimum":0,"maximum":255}"#
     }
@@ -273,6 +320,10 @@ impl Validate for u16 {
     fn read(input: std.json.Value, mut ctx: Context) -> u16 fails { Invalid } {
         read_unsigned(input, mut ctx, 65_535)?.to_u16()
     }
+    fn write(value: u16, mut out: str) {
+        out.push_u64(value.to_u64())
+    }
+    fn check(value: u16, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         r#"{"type":"integer","minimum":0,"maximum":65535}"#
     }
@@ -283,6 +334,10 @@ impl Validate for u32 {
     fn read(input: std.json.Value, mut ctx: Context) -> u32 fails { Invalid } {
         read_unsigned(input, mut ctx, 4_294_967_295)?.to_u32()
     }
+    fn write(value: u32, mut out: str) {
+        out.push_u64(value.to_u64())
+    }
+    fn check(value: u32, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         r#"{"type":"integer","minimum":0,"maximum":4294967295}"#
     }
@@ -293,6 +348,10 @@ impl Validate for u64 {
     fn read(input: std.json.Value, mut ctx: Context) -> u64 fails { Invalid } {
         read_unsigned(input, mut ctx, std.u64.MAX)?
     }
+    fn write(value: u64, mut out: str) {
+        out.push_u64(value)
+    }
+    fn check(value: u64, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         r#"{"type":"integer","minimum":0}"#
     }
@@ -315,6 +374,10 @@ impl Validate for f64 {
         ctx.error("float_parsing", "input is not a valid finite number")
         fail Invalid {}
     }
+    fn write(value: f64, mut out: str) {
+        out.push(std.json.encode(value))
+    }
+    fn check(value: f64, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         r#"{"type":"number","format":"double"}"#
     }
@@ -343,6 +406,10 @@ impl Validate for bool {
         ctx.error("bool_parsing", "input is not a valid boolean")
         fail Invalid {}
     }
+    fn write(value: bool, mut out: str) {
+        out.push(if value { "true" } else { "false" })
+    }
+    fn check(value: bool, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         r#"{"type":"boolean"}"#
     }
@@ -357,6 +424,10 @@ impl Validate for str {
         }
         transform_text(value, ctx.config())
     }
+    fn write(value: str, mut out: str) {
+        out.push(std.json.encode(value))
+    }
+    fn check(value: str, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str { r#"{"type":"string"}"# }
     fn describe(mut shape: ObjectShape, mut registry: SchemaRegistry) {}
 }
@@ -390,6 +461,13 @@ impl<T: Validate> Validate for Option<T> {
         if input.is_null() { return .None }
         .Some(Validate.read<T>(input, mut ctx)?)
     }
+    fn write(value: Option<T>, mut out: str) {
+        match value {
+            .Some(present) => Validate.write<T>(present, mut out),
+            .None => out.push("null"),
+        }
+    }
+    fn check(value: Option<T>, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         let inner = Validate.schema<T>(mut registry)
         "{\"anyOf\":[$inner,{\"type\":\"null\"}]}"
@@ -418,6 +496,15 @@ impl<T: Validate> Validate for Vec<T> {
         if failed { fail Invalid {} }
         out
     }
+    fn write(value: Vec<T>, mut out: str) {
+        out.push("[")
+        for i in 0..value.len() {
+            if i > 0 { out.push(",") }
+            Validate.write<T>(value[i], mut out)
+        }
+        out.push("]")
+    }
+    fn check(value: Vec<T>, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str {
         let items = Validate.schema<T>(mut registry)
         "{\"type\":\"array\",\"items\":$items}"
@@ -442,6 +529,10 @@ impl Validate for std.json.Value {
         fails { Invalid } {
         input.clone()
     }
+    fn write(value: std.json.Value, mut out: str) {
+        out.push(value.encode())
+    }
+    fn check(value: std.json.Value, mut ctx: Context) {}
     fn schema(mut registry: SchemaRegistry) -> str { "{}" }
     fn describe(mut shape: ObjectShape, mut registry: SchemaRegistry) {}
 }

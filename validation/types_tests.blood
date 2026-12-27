@@ -1,0 +1,151 @@
+/// Tests of patterns, custom checks, output names and the richer types.
+namespace ferro.validation
+
+/// Reports user names that the site keeps for itself.
+priv fn check_reserved(value: str, mut ctx: Context) {
+    if value == "admin" { ctx.error("reserved", "this name is reserved") }
+}
+
+/// Requires the period to end after it starts.
+priv fn check_period(period: Period, mut ctx: Context) {
+    if period.end < period.start {
+        ctx.error("period_order", "the end is before the start")
+    }
+}
+
+@derive(ferro.validation.Validate, Eq, Show)
+struct Profile {
+    @ferro.validation.Validate(
+        pattern: "^[a-z][a-z0-9_]*$",
+        max_length: 12,
+        check: check_reserved,
+        output: "userName",
+    )
+    user_name: str,
+    @ferro.validation.Validate(url: true, alias: "site")
+    website: Option<str>,
+    @ferro.validation.Validate(pattern: "^#")
+    color: str = "#fff",
+}
+
+@derive(ferro.validation.Validate, Copy, Eq, Show)
+@ferro.validation.Validate(check: check_period)
+struct Period { start: std.time.Date, end: std.time.Date }
+
+/// Holds a model whose output has other names.
+@derive(ferro.validation.Validate)
+struct Team { lead: Profile, size: u8 }
+
+@derive(ferro.validation.Validate)
+struct Everything {
+    at: std.time.Timestamp,
+    id: std.Uuid,
+    @ferro.validation.Validate(ge: 0)
+    price: decimal.Decimal,
+    scores: Map<str, i64>,
+    @ferro.validation.Validate(max_length: 2)
+    labels: std.BTreeMap<str, str>,
+    point: (f64, f64),
+    row: (str, u8, bool),
+}
+
+/// Lists the errors of JSON text read as `T`, as `path:code`.
+priv fn problems<T: Validate>(text: str) -> str { check_codes<T>(text) }
+
+/// Reads JSON text and writes the value back.
+priv fn round_trip<T: Validate>(text: str) -> str {
+    let ctx = Context.for_json("")
+    let input = std.json.Value.parse(text) ?? return "bad json"
+    match (try parse_value<T>(input, mut ctx)) {
+        .Ok(value) => to_json<T>(value),
+        .Err(_) => errors_json(ctx.errors()),
+    }
+}
+
+test "patterns match the text and report the key" {
+    assert problems<Profile>(r#"{"user_name":"ann_1"}"#) == ""
+    assert problems<Profile>(r#"{"user_name":"1ann"}"#)
+        == "body.user_name:string_pattern_mismatch"
+    assert problems<Profile>(r##"{"user_name":"a","color":"red"}"##)
+        == "body.color:string_pattern_mismatch"
+    assert problems<Profile>(r#"{"user_name":5}"#)
+        == "body.user_name:string_type"
+}
+
+test "urls need http or https and a host" {
+    assert is_url("https://example.com/a?b=c")
+    assert is_url("http://localhost:8000")
+    assert !is_url("ftp://example.com")
+    assert !is_url("example.com")
+    assert !is_url("https://")
+    assert problems<Profile>(r#"{"user_name":"a","site":"nope"}"#)
+        == "body.site:url_parsing"
+}
+
+test "custom checks run on fields and models" {
+    assert problems<Profile>(r#"{"user_name":"admin"}"#)
+        == "body.user_name:reserved"
+    let wrong = r#"{"start":"2026-02-01","end":"2026-01-01"}"#
+    assert problems<Period>(wrong) == "body:period_order"
+}
+
+test "output uses its own names" {
+    assert round_trip<Profile>(r#"{"user_name":"a","site":"http://b.c"}"#)
+        == r##"{"userName":"a","website":"http://b.c","color":"#fff"}"##
+}
+
+test "every type survives a round trip" {
+    let text = r#"{"at":"2026-12-27T08:23:00Z","id":"0190163d-8694-739b-aea5-966c26f8ad91","price":"19.90","scores":{"b":2,"a":1},"labels":{"y":"2","x":"1"},"point":[1.5,2.0],"row":["r",7,true]}"#
+    let out = round_trip<Everything>(text)
+    assert out.contains(r#""at":"2026-12-27T08:23:00Z""#)
+    assert out.contains(r#""id":"0190163d-8694-739b-aea5-966c26f8ad91""#)
+    assert out.contains(r#""price":"19.90","scores":{"b":2,"a":1}"#)
+    assert out.contains(r#""labels":{"x":"1","y":"2"}"#)
+    assert out.contains(r#""row":["r",7,true]"#)
+}
+
+test "invalid values of the richer types are located" {
+    let text = r#"{"at":"today","id":"x","price":-1,"scores":{"a":"b"},"labels":{"x":"1","y":"2","z":"3"},"point":[1],"row":["r",300,true]}"#
+    assert problems<Everything>(text)
+        == "body.at:datetime_parsing body.id:uuid_parsing body.price:greater_than_equal body.scores.a:int_parsing body.labels:too_long body.point:tuple_length body.row.1:int_out_of_range"
+    assert problems<std.time.Date>("\"2026-02-30\"") == "body:date_parsing"
+    assert problems<decimal.Decimal>("\"x\"") == "body:decimal_parsing"
+    assert problems<decimal.Decimal>("true") == "body:decimal_type"
+    assert problems<Map<str, i64>>("[]") == "body:dict_type"
+}
+
+test "schemas split models whose output differs" {
+    let registry = SchemaRegistry.new()
+    let _ = Validate.schema<Team>(mut registry)
+    let _ = Validate.schema<Period>(mut registry)
+    registry.output_mode(true)
+    let team = Validate.schema<Team>(mut registry)
+    let period = Validate.schema<Period>(mut registry)
+    let renames = registry.settle()
+    assert rename(team, renames) == schema_ref("TeamOutput")
+    assert rename(period, renames) == schema_ref("Period")
+    let json = registry.components_json()
+    assert json.contains("\"ProfileOutput\":")
+    assert json.contains("\"userName\":")
+    assert json.contains(r#""pattern":"^[a-z][a-z0-9_]*$""#)
+    assert json.contains(r#""format":"uri""#)
+    assert !json.contains("PeriodOutput")
+}
+
+test "a model that is only written keeps its plain name" {
+    let registry = SchemaRegistry.new()
+    registry.output_mode(true)
+    let profile = Validate.schema<Profile>(mut registry)
+    let renames = registry.settle()
+    assert rename(profile, renames) == schema_ref("Profile")
+    assert registry.components_json().contains("\"Profile\":")
+}
+
+test "one name for two types is a conflict" {
+    let registry = SchemaRegistry.new()
+    assert registry.begin("User", "a.User")
+    assert !registry.begin("User", "a.User")
+    assert registry.conflicts().len() == 0
+    assert !registry.begin("User", "b.User")
+    assert registry.conflicts().len() == 1
+}

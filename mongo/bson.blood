@@ -1,0 +1,207 @@
+/// BSON documents, the messages of MongoDB.
+namespace ferro.mongo
+
+/// A BSON value.
+@derive(Eq, Show)
+pub enum Bson {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Bytes(Vec<u8>),
+    /// Members in order; the first one names a command.
+    Document(Vec<(str, Bson)>),
+    Array(Vec<Bson>),
+    /// A type that models cannot hold, such as an object id: its number.
+    Other(u8),
+}
+
+/// Deepest nesting that is read.
+priv const MAX_DEPTH: u64 = 100
+
+/// Returns a member of a document.
+pub fn Bson.get(value: Bson, name: str) -> Option<view Bson>
+    from { value } {
+    let .Document(members) = value else { return .None }
+    for i in 0..members.len() {
+        if members[i].0 == name { return .Some(members[i].1) }
+    }
+    .None
+}
+
+/// Returns a whole number, whatever numeric type it was sent as.
+pub fn Bson.as_i64(value: Bson) -> Option<i64> {
+    match value {
+        .Int(number) => .Some(number),
+        // Beyond this, a double does not hold every whole number.
+        .Real(number) if number > -9.0e15 && number < 9.0e15 => {
+            .Some(number.to_i64())
+        }
+        _ => .None,
+    }
+}
+
+/// Encodes a document.
+///
+/// Args:
+///     members: Its members, in order.
+///
+/// Returns:
+///     The bytes; fails with `Usage` when a key contains a zero byte.
+pub fn encode(members: Vec<(str, Bson)>) -> Vec<u8> fails { sql.Error } {
+    let out = std.bytes.Bytes.new()
+    push_document(mut out, members)?
+    out.into_vec()
+}
+
+/// Appends a document with its length.
+priv fn push_document(mut out: std.bytes.Bytes, members: Vec<(str, Bson)>)
+    fails { sql.Error } {
+    let body = std.bytes.Bytes.new()
+    for (name, value) in members { push_member(mut body, name, value)? }
+    out.push_u32_le((body.len() + 5).to_u32())
+    out.push_bytes(body.view_of())
+    out.push_byte(0)
+}
+
+/// Appends the type, key and value of one member.
+priv fn push_member(mut out: std.bytes.Bytes, name: str, value: Bson)
+    fails { sql.Error } {
+    if name.contains("\0") { fail sql.Error.Usage }
+    let kind: u8 = match value {
+        .Real(_) => 0x01,
+        .Text(_) => 0x02,
+        .Document(_) => 0x03,
+        .Array(_) => 0x04,
+        .Bytes(_) => 0x05,
+        .Bool(_) => 0x08,
+        .Null => 0x0A,
+        .Int(_) => 0x12,
+        .Other(_) => fail sql.Error.Usage,
+    }
+    out.push_byte(kind)
+    out.push_str(name)
+    out.push_byte(0)
+    match value {
+        .Real(number) => out.push_u64_le(std.f64.to_bits(number)),
+        .Text(text) => {
+            out.push_u32_le((text.len() + 1).to_u32())
+            out.push_str(text)
+            out.push_byte(0)
+        }
+        .Document(members) => push_document(mut out, members)?,
+        .Array(items) => {
+            let members: Vec<(str, Bson)> = []
+            for i in 0..items.len() { members.push(("$i", items[i].clone())) }
+            push_document(mut out, members)?
+        }
+        .Bytes(bytes) => {
+            out.push_u32_le(bytes.len().to_u32())
+            out.push_byte(0)
+            out.push_bytes(bytes.view_of())
+        }
+        .Bool(flag) => out.push_byte(if flag { 1 } else { 0 }),
+        .Int(number) => out.push_u64_le(number.to_u64()),
+        .Null | .Other(_) => {}
+    }
+}
+
+/// Decodes a document.
+///
+/// Args:
+///     data: Exactly one document.
+///
+/// Returns:
+///     The document; fails when it is damaged.
+pub fn decode(move data: Vec<u8>) -> Bson fails { ferro.wire.Error } {
+    let reader = ferro.wire.Reader.new(move data)
+    let document = read_document(mut reader, false, 0)?
+    if reader.left() != 0 { fail ferro.wire.Error.Malformed }
+    document
+}
+
+/// Reads a document, or an array, which is one with numbers as keys.
+priv fn read_document(
+    mut reader: ferro.wire.Reader,
+    is_array: bool,
+    depth: u64,
+) -> Bson fails { ferro.wire.Error } {
+    if depth > MAX_DEPTH { fail ferro.wire.Error.Malformed }
+    let size = reader.unsigned(4)?
+    if size < 5 || size - 4 > reader.left() {
+        fail ferro.wire.Error.Malformed
+    }
+    let end = reader.position() + size - 4
+    let members: Vec<(str, Bson)> = []
+    let items: Vec<Bson> = []
+    loop {
+        let kind = reader.unsigned(1)?.to_u8()
+        if kind == 0 { break }
+        let name = std.bytes.to_str(reader.until_zero()?.view_of())
+            ?? fail ferro.wire.Error.Malformed
+        let value = read_value(mut reader, kind, depth)?
+        if is_array { items.push(value) } else { members.push((name, value)) }
+    }
+    if reader.position() != end { fail ferro.wire.Error.Malformed }
+    if is_array { .Array(items) } else { .Document(members) }
+}
+
+/// Reads one value of the given type.
+priv fn read_value(mut reader: ferro.wire.Reader, kind: u8, depth: u64)
+    -> Bson fails { ferro.wire.Error } {
+    match kind {
+        0x01 => .Real(reader.double()?),
+        0x02 | 0x0D | 0x0E => {
+            let size = reader.unsigned(4)?
+            if size == 0 { fail ferro.wire.Error.Malformed }
+            let text = reader.text(size - 1)?
+            reader.skip(1)?
+            .Text(text)
+        }
+        0x03 => read_document(mut reader, false, depth + 1)?,
+        0x04 => read_document(mut reader, true, depth + 1)?,
+        0x05 => {
+            let size = reader.unsigned(4)?
+            reader.skip(1)?
+            .Bytes(reader.bytes(size)?)
+        }
+        0x08 => .Bool(reader.unsigned(1)? != 0),
+        0x06 | 0x0A => .Null,
+        0x10 => .Int(reader.signed(4)?),
+        0x09 | 0x12 => .Int(reader.signed(8)?),
+        _ => {
+            match kind {
+                0x07 => reader.skip(12)?,
+                0x11 => reader.skip(8)?,
+                0x13 => reader.skip(16)?,
+                0x7F | 0xFF => {}
+                0x0B => {
+                    let _ = reader.until_zero()?
+                    let _ = reader.until_zero()?
+                }
+                _ => fail ferro.wire.Error.Malformed,
+            }
+            .Other(kind)
+        }
+    }
+}
+
+test "documents survive a round trip" {
+    let members: Vec<(str, Bson)> = [
+        ("a", .Int(-5)),
+        ("b", .Text("héllo")),
+        ("c", .Array([.Bool(true), .Null, .Real(1.5)])),
+        ("d", .Document([("e", .Bytes([1, 0, 255]))])),
+    ]
+    let data = encode(members)?
+    assert decode(data)? == Bson.Document(members)
+}
+
+test "damaged documents are refused" {
+    let data = encode([("a", Bson.Text("abc"))])?
+    for size in 0..data.len() {
+        assert (try decode(data.slice(0, size))) is .Err(_)
+    }
+    assert (try encode([("a\0", Bson.Null)])) is .Err(.Usage)
+}

@@ -1,0 +1,10 @@
+/// `ferro.cache`: keeps values that are expensive to compute.
+Package {
+    name: "ferro.cache"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "cache", source: .Blood, caps: [] }
+        Dep { name: "ferro.validation", caps: [] }
+    ]
+    caps: [.Clock]
+}

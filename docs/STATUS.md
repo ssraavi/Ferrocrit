@@ -1,37 +1,50 @@
 # Status
 
 What works, what is missing and what to know before you use Ferrocrit 0.1.0.
-It targets Blood 0.0.23.
+It targets Blood 0.0.24.
 
 ## What works
 
 | Package | Status |
 |---|---|
-| `ferro.core` | Routing, extractors, problem documents, blocking routes, server |
-| `ferro.validation` | Typed decoding, constraints, every error at once, JSON Schema |
-| `ferro.openapi` | OpenAPI 3.1 document, Swagger UI and ReDoc |
-| `ferro.orm` | Models, filters, ordering, limits, create, update and delete |
+| `ferro.core` | Routing, extractors, forms, uploads, sessions, credentials, pagination, middleware, static files, WebSockets, server-sent events, jobs, health checks, lifespan hooks, TLS and HTTP/2 |
+| `ferro.validation` | Typed decoding, constraints, patterns, URLs, your own rules, output names, maps, tuples, dates, UUIDs, decimals, JSON Schema |
+| `ferro.openapi` | OpenAPI 3.1 with security schemes, several responses, examples and conflict checks; Swagger UI and ReDoc |
+| `ferro.orm` | Querysets, relations, reports, window functions, subqueries, cursors, signals, bulk writes, row locks, transactions and migrations |
 | `ferro.sqlite` | SQLite files and databases in memory |
+| `ferro.mysql` | MySQL 8 |
+| `ferro.mongo` | Querysets on one collection |
+| `ferro.cache`, `ferro.config`, `ferro.cli` | Cache, settings and command line |
 
-PostgreSQL is not ready: its SQL is tested as text only, never against a
-server.
+## How it was tested
 
-## What is missing
+| Database | Tested with |
+|---|---|
+| SQLite | `bsqlite` of Blood 0.0.24 |
+| PostgreSQL | PostgreSQL 16, through `sql.pg` |
+| MySQL | MySQL 8.0, with both password methods |
+| MongoDB | FerretDB 1.24, which speaks MongoDB's protocol. **Not yet a real MongoDB server** |
 
-- **Validation:** patterns, URLs, separate names for output, custom
-  validators, maps, tuples, dates, UUIDs and decimals.
-- **OpenAPI:** security schemes, several responses per operation, examples
-  and schema name conflict checks.
-- **Core:** middleware, WebSocket, SSE, forms, multipart, static files,
-  sessions, security extractors, rate limits, pagination, background tasks,
-  health checks, lifespan hooks, response compression, HTTP/2 and TLS.
-- **ORM:** relations, joins, aggregates, annotations, window functions,
-  subqueries, cursors, signals, bulk writes, row locks, transactions through
-  the ORM, migrations, MySQL and MongoDB.
-- **Tooling:** a command line, caching and configuration.
+`tools/live.py` checks forms, middleware, WebSockets, event streams, TLS and
+HTTP/2 with real clients on Linux.
 
-Some of these exist in Blood's own packages (`pkg/http`, `pkg/sql`) and need
-only a Ferrocrit surface.
+## Limits
+
+- **`ferro.mysql` and `ferro.mongo` do not encrypt** their connections. Use
+  them on one machine or a private network only.
+- **WebSockets need plain HTTP/1.1.** `pkg/http` cannot hand over an encrypted
+  connection, so put a proxy in front that ends TLS. Event streams also work
+  with `serve_live` over TLS.
+- **HTTP/2 uses one thread per connection,** 64 by default, and answers the
+  requests of a connection one after another. It has no WebSockets or event
+  streams. For many clients, let a proxy speak HTTP/2.
+- **TLS is version 1.3 only.** Clients that know only TLS 1.2 are refused.
+- **Rate limits, topics, jobs and the cache belong to one process.** Several
+  processes do not share them, and a crash loses waiting jobs.
+- **Uploads are held in memory** and count toward the 2 MiB limit of a body.
+- **MongoDB has no joins, reports or transactions** here.
+- **Migrations are written by hand.** `diff` prints SQL for missing tables and
+  columns only; it does not notice changed or removed ones.
 
 ## What to know
 
@@ -55,5 +68,5 @@ only a Ferrocrit surface.
 - **HTTP/1.0 connections close after each response,** even when the client
   asks to keep them open.
 - **SQLite is Blood's `bsqlite`,** not the C library. Read its
-  [limits](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/bsqlite/README.md)
+  [limits](https://github.com/anomalyco/blood/blob/v0.0.24/pkg/bsqlite/README.md)
   before trusting it with data.
