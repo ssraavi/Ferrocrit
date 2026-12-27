@@ -30,6 +30,9 @@ pub layer Store.None: Store {
     fn clear() {}
 }
 
+/// Longest time that a value is kept, 100 years in milliseconds.
+priv const MAX_TTL_MS: u64 = 3_155_760_000_000
+
 /// Locks that share the entries, so that threads rarely wait.
 priv const SHARDS: u64 = 16
 
@@ -64,7 +67,7 @@ pub layer Store.Memory(max_entries: u64): Store needs { std.sys.Clock }
 
     fn write(key: str, value: str, ttl_ms: u64) {
         let now = std.sys.Clock.now()
-        let ttl = ttl_ms * 1_000_000
+        let ttl = std.num.min(ttl_ms, MAX_TTL_MS) * 1_000_000
         table.shard_for_str(key).with { mut shard =>
             let _ = if ttl == 0 {
                 shard.put_at(key.clone(), value.clone(), now)
@@ -132,10 +135,12 @@ test "values expire" {
     provide { std.sys.Host, Store.Memory(100) } {
         Store.write("short", "1", 1)
         Store.write("long", "2", 60_000)
+        Store.write("forever", "3", std.u64.MAX)
         let end = std.sys.Clock.now() + 3_000_000
         while std.sys.Clock.now() < end {}
         assert Store.read("short") is .None
         assert Store.read("long") == .Some("2")
+        assert Store.read("forever") == .Some("3")
     }
 }
 

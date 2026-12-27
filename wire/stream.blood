@@ -145,9 +145,11 @@ priv fn Stream.receive(mut stream: Stream)
         mut events,
         .Some(stream.patience),
     ) catch {
-        problem => if problem.is_interrupted() { 1 } else {
+        problem => {
+            // The caller waits again; reading now could block forever.
+            if problem.is_interrupted() { return }
             fail Error.Closed
-        },
+        }
     }
     if ready == 0 { fail Error.Timeout }
     let received = try std.sys.Net.recv_upto(
