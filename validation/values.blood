@@ -24,8 +24,7 @@ pub struct ValidateAttrs {
 
 /// A type that can be read from untrusted input and described as a schema.
 ///
-/// Siderite prepares a raw value and then hands it to Serde. Here one typed
-/// pass does both, so a value that is accepted is already decoded.
+/// One pass checks and decodes, so an accepted value is ready to use.
 @deriver(
     ferrocrit.validation.derive_validate,
     attrs: ferrocrit.validation.ValidateAttrs,

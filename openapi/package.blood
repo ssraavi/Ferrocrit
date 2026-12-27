@@ -1,5 +1,4 @@
 /// `ferrocrit.openapi`: OpenAPI 3.1 documents and documentation pages.
-/// Ported from the `siderite-openapi` crate.
 Package {
     name: "ferrocrit.openapi"
     version: "0.1.0"

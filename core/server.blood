@@ -1,11 +1,11 @@
 /// Runs an application on every core.
 ///
-/// Siderite shares one listener between tokio's workers. Here each worker
-/// owns a listener on the same port and the kernel spreads connections.
+/// Each worker owns a listener on the same port and the kernel spreads
+/// connections.
 /// Next to each worker, a few threads run the handlers of blocking routes.
 namespace ferrocrit.core
 
-/// Largest accepted request body: 2 MiB, as in Siderite.
+/// Largest accepted request body: 2 MiB.
 pub const MAX_BODY: u64 = 2_097_152
 
 /// How often an idle worker checks whether the server is stopping.

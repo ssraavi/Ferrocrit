@@ -1,13 +1,10 @@
 # Ferrocrit
 
 A web framework for [Blood](https://github.com/anomalyco/blood) with typed
-routes, Pydantic-style validation, OpenAPI 3.1 and a Django-style ORM. It is a
-port of [Siderite](https://github.com/ssraavi/siderite), which is written in
-Rust.
+routes, Pydantic-style validation, OpenAPI 3.1 and a Django-style ORM.
 
-> **Experimental.** This is a first slice of Siderite, not all of it, and
-> Blood itself is pre-alpha. Do not use it in production.
-> [What is and isn't ported](docs/MIGRATION.md)
+> **Experimental.** Many features are missing, and Blood itself is pre-alpha.
+> Do not use it in production. [What works and what doesn't](docs/STATUS.md)
 
 ```blood
 @derive(ferrocrit.validation.Validate, std.Json)
@@ -62,18 +59,19 @@ curl 'http://127.0.0.1:8000/hello/world?shout=yes'
 `examples/hello_world` is the smallest application, and `bench/todo` is a CRUD
 API on SQLite.
 
-## Compared with Siderite
+## Performance
 
-| | Siderite | Ferrocrit |
-|---|---|---|
-| `POST /echo` (JSON) | 95,301 req/s | 228,075 req/s |
-| `GET /todos/1` (SQLite, by key) | 49,173 req/s | 76,157 req/s |
-| `GET /todos` (SQLite, 20 rows) | 36,705 req/s | 37,118 req/s |
-| `POST /todos` (SQLite) | 24,407 req/s | 36,343 req/s |
-| `POST /todos` (SQLite, every commit flushed) | 13,144 req/s | 33,624 req/s |
+| Request | Throughput |
+|---|---|
+| `GET /` (text) | 259,535 req/s |
+| `POST /echo` (JSON) | 228,075 req/s |
+| `GET /todos/1` (SQLite, by key) | 76,157 req/s |
+| `GET /todos` (SQLite, 20 rows) | 37,118 req/s |
+| `POST /todos` (SQLite) | 36,343 req/s |
+| `POST /todos` (SQLite, every commit flushed) | 33,624 req/s |
 
 One server core and 32 connections.
-[All results, method and caveats](docs/BENCHMARKS.md)
+[Method, caveats and a comparison with a Rust framework](docs/BENCHMARKS.md)
 
 ## Development
 

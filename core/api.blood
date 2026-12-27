@@ -1,6 +1,5 @@
 /// Route declarations that also document the API.
 ///
-/// Siderite derives a route's documentation from its handler's signature.
 /// Blood has no attribute macros on plain functions, so each route states
 /// its inputs and output next to its path.
 namespace ferrocrit.core

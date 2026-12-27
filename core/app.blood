@@ -4,7 +4,7 @@ namespace ferrocrit.core
 /// An application: its description, routes and handler.
 ///
 /// Implement it as a `layer`. State such as a database is another service
-/// that the layer `needs`, which replaces Siderite's dependency injection.
+/// that the layer `needs`.
 pub service App {
     /// Title and version shown in the documentation.
     fn info() -> ferrocrit.openapi.Info
@@ -60,7 +60,7 @@ priv fn build_docs() -> Docs needs { App }
 /// Serves an [[App]] through `pkg/http`.
 ///
 /// It adds the documentation routes, renders failures as problem documents
-/// and answers unmatched requests the way Siderite does.
+/// and answers unmatched requests with 404 or 405.
 pub layer Adapter: http.App needs { App }
     fails { ferrocrit.openapi.DocumentError } {
     let docs: Docs = build_docs()?

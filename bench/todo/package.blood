@@ -1,4 +1,4 @@
-/// Todo API used by the benchmarks, ported from Siderite's `siderite_todo`.
+/// Todo API used by the benchmarks.
 Package {
     name: "bench.todo"
     version: "0.1.0"

@@ -1,7 +1,6 @@
 /// Compile-time implementation of `@derive(ferrocrit.validation.Validate)`.
 ///
-/// This replaces the `#[derive(Validate, Schema)]` procedural macros of
-/// `siderite-macros`: one derive writes both the reader and the schema.
+/// One derive writes both the reader and the schema.
 namespace ferrocrit.validation
 
 /// The functions and types that generated code refers to.

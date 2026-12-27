@@ -1,7 +1,7 @@
 /// Models and requests shared by the in-process benchmarks.
 ///
-/// Each one copies its counterpart in `siderite-bench`, so the two
-/// frameworks do the same work.
+/// They equal those of the Rust benchmarks that `docs/BENCHMARKS.md`
+/// compares with, so the two frameworks do the same work.
 namespace bench.micro
 
 /// Line item nested inside [[Order]].
@@ -134,7 +134,8 @@ const ROWS: i64 = 100
 const LOOKUP_ID: i64 = 50
 
 /// Creates and fills the benchmark table.
-fn seed() needs { ferrocrit.orm.Backend } fails { ferrocrit.orm.Error, sql.Error } {
+fn seed() needs { ferrocrit.orm.Backend }
+    fails { ferrocrit.orm.Error, sql.Error } {
     ferrocrit.orm.Backend.script(
         ferrocrit.orm.create_table<Widget>(.Sqlite),
     )?

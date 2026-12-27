@@ -1,4 +1,4 @@
-/// SQL text tests ported from `siderite-backends`' compiler tests.
+/// Tests of the SQL text for SQLite and PostgreSQL.
 namespace ferrocrit.orm
 
 /// Selects from the table the original tests use.

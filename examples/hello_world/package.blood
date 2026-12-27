@@ -1,4 +1,4 @@
-/// Minimal Ferrocrit application, ported from Siderite's `hello_world`.
+/// Minimal Ferrocrit application.
 Package {
     name: "examples.hello_world"
     version: "0.1.0"

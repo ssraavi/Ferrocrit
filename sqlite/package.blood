@@ -1,5 +1,4 @@
 /// `ferrocrit.sqlite`: runs querysets directly on Blood's SQLite engine.
-/// Takes the place of the native SQLite backend of `siderite-backends`.
 Package {
     name: "ferrocrit.sqlite"
     version: "0.1.0"

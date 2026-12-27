@@ -1,5 +1,4 @@
 /// `ferrocrit.orm`: models, expressions, lazy querysets and their backend.
-/// Ported from `siderite-orm` and the SQL compiler of `siderite-backends`.
 Package {
     name: "ferrocrit.orm"
     version: "0.1.0"

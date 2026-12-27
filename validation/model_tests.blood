@@ -1,7 +1,7 @@
-/// Tests ported from `siderite-validation`'s reference model.
+/// Tests of a model that uses most rules.
 namespace ferrocrit.validation
 
-/// The model used by Siderite's own `Signup` tests.
+/// A sign-up form.
 @derive(ferrocrit.validation.Validate, Eq, Show)
 @ferrocrit.validation.Validate(extra_forbid: true, str_strip_whitespace: true)
 struct Signup {
@@ -138,7 +138,7 @@ test "text input makes one value a list" {
     assert parse_value<Vec<i64>>(input, mut ctx)? == [7i64]
 }
 
-test "email rules match siderite" {
+test "email addresses need a name, an at sign and a dotted domain" {
     assert is_email("a@b.c")
     assert !is_email("@b.c")
     assert !is_email("a@bc")
@@ -153,6 +153,6 @@ test "schemas describe constraints once per model" {
         == r##"{"type":"array","items":{"$ref":"#/components/schemas/Signup"}}"##
     let _ = Validate.schema<Signup>(mut registry)
     let json = registry.components_json()
-    let expected = r##"{"Signup":{"type":"object","description":"The model used by Siderite's own `Signup` tests.","properties":{"login":{"type":"string","minLength":2},"age":{"anyOf":[{"type":"integer","minimum":0,"maximum":255},{"type":"null"}],"minimum":18},"tags":{"type":"array","items":{"type":"string"}}},"required":["login","tags"],"additionalProperties":false}}"##
+    let expected = r##"{"Signup":{"type":"object","description":"A sign-up form.","properties":{"login":{"type":"string","minLength":2},"age":{"anyOf":[{"type":"integer","minimum":0,"maximum":255},{"type":"null"}],"minimum":18},"tags":{"type":"array","items":{"type":"string"}}},"required":["login","tags"],"additionalProperties":false}}"##
     assert json == expected
 }

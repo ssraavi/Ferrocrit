@@ -1,4 +1,4 @@
-/// In-process benchmarks with the workloads of `siderite-bench`.
+/// In-process benchmarks of the framework's hot paths.
 Package {
     name: "bench.micro"
     version: "0.1.0"

@@ -1,6 +1,7 @@
 # Benchmarks
 
-Ferrocrit against Siderite commit `2a355e3`, measured on 2026-12-26.
+Ferrocrit against [Siderite](https://github.com/ssraavi/siderite), the Rust
+framework it was ported from, at commit `2a355e3`. Measured on 2026-12-26.
 
 **In short:** Ferrocrit is faster in every workload except `GET /todos` with
 20 rows, where the two are level.
@@ -151,5 +152,6 @@ python3 bench/http_bench.py --siderite ../siderite/target/release \
 ```
 
 The HTTP runner needs `wrk`, `taskset` and two cores. It checks that every
-answered `POST /todos` left a row in the database. Raw results, every trial
+answered `POST /todos` left a row in the database. `tools/parity.py` checks
+that both applications answer the same requests alike. Raw results, every trial
 included, are in [`bench/results`](../bench/results).

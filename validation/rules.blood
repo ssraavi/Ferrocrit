@@ -166,7 +166,7 @@ priv fn compare(exact: Option<i64>, approximate: f64, bound: i64) -> Side {
 
 /// Reports `multiple_of` unless the number divides evenly.
 ///
-/// The messages differ between integers and floats, as in Siderite.
+/// The messages differ between integers and floats.
 priv fn check_multiple(
     exact: Option<i64>,
     approximate: f64,
@@ -198,7 +198,7 @@ priv fn check_multiple(
 
 /// Returns whether `text` looks like an email address.
 ///
-/// This is Siderite's pragmatic check, not RFC 5322: one `@`, a non-empty
+/// This is a pragmatic check, not RFC 5322: one `@`, a non-empty
 /// local part, a dot in the domain and no whitespace.
 ///
 /// Args:

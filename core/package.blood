@@ -1,5 +1,4 @@
 /// `ferrocrit.core`: applications, extractors, errors and the HTTP server.
-/// Ported from the routing, extraction and error parts of `siderite-core`.
 Package {
     name: "ferrocrit.core"
     version: "0.1.0"

@@ -1,7 +1,6 @@
 /// Renders plans as parameterized SQL.
 ///
-/// The text matches the compiler of `siderite-backends` for the operations
-/// both support, except for some text lookups on SQLite.
+/// Equal plans produce equal text, so prepared statements are reused.
 namespace ferrocrit.orm
 
 /// SQL text and the parameters its placeholders bind, in order.
