@@ -22,8 +22,8 @@ It targets Blood 0.0.24.
 |---|---|
 | SQLite | `bsqlite` of Blood 0.0.24 |
 | PostgreSQL | PostgreSQL 16, through `sql.pg` |
-| MySQL | MySQL 8.0, with both password methods |
-| MongoDB | FerretDB 1.24, which speaks MongoDB's protocol. **Not yet a real MongoDB server** |
+| MySQL | MySQL 8.0, with both password methods, and MariaDB 10.11 |
+| MongoDB | MongoDB 8.0, with and without a login, and FerretDB 1.24 |
 
 `tools/live.py` checks forms, middleware, WebSockets, event streams, TLS and
 HTTP/2 with real clients on Linux.
@@ -37,7 +37,12 @@ HTTP/2 with real clients on Linux.
   with `serve_live` over TLS.
 - **HTTP/2 uses one thread per connection,** 64 by default, and answers the
   requests of a connection one after another. It has no WebSockets or event
-  streams. For many clients, let a proxy speak HTTP/2.
+  streams. 64 idle clients can therefore keep others waiting for up to
+  `idle_ms`, a minute by default. On the internet, let a proxy speak HTTP/2.
+- **Sessions cannot be ended by the server.** Logging out deletes the cookie,
+  but a copy works until it expires; see [`ferro.core`](../core/README.md).
+- **MySQL ignores case in `eq`** by default; see
+  [`ferro.mysql`](../mysql/README.md).
 - **TLS is version 1.3 only.** Clients that know only TLS 1.2 are refused.
 - **Rate limits, topics, jobs and the cache belong to one process.** Several
   processes do not share them, and a crash loses waiting jobs.

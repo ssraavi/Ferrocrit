@@ -75,15 +75,14 @@ curl 'http://127.0.0.1:8000/hello/world?shout=yes'
 
 | Request | Throughput |
 |---|---|
-| `GET /` (text) | 259,535 req/s |
-| `POST /echo` (JSON) | 228,075 req/s |
-| `GET /todos/1` (SQLite, by key) | 76,157 req/s |
-| `GET /todos` (SQLite, 20 rows) | 37,118 req/s |
-| `POST /todos` (SQLite) | 36,343 req/s |
-| `POST /todos` (SQLite, every commit flushed) | 33,624 req/s |
+| `GET /` (text) | 263,085 req/s |
+| `POST /echo` (JSON) | 244,177 req/s |
+| `GET /todos/1` (SQLite, by key) | 86,304 req/s |
+| `GET /todos` (SQLite, 20 rows) | 40,167 req/s |
+| `POST /todos` (SQLite) | 38,586 req/s |
+| `POST /todos` (SQLite, every commit flushed) | 36,238 req/s |
 
-One server core and 32 connections, measured with an earlier version on
-Blood 0.0.23.
+One server core and 32 connections, on Blood 0.0.24.
 [Method, caveats and a comparison with a Rust framework](docs/BENCHMARKS.md)
 
 ## Development

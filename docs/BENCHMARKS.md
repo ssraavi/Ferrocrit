@@ -1,10 +1,10 @@
 # Benchmarks
 
 Ferrocrit against [Siderite](https://github.com/ssraavi/siderite), the Rust
-framework it was ported from, at commit `2a355e3`. Measured on 2026-12-26.
+framework it was ported from, at commit `2a355e3`. Measured on 2026-12-27.
 
-**In short:** Ferrocrit is faster in every workload except `GET /todos` with
-20 rows, where the two are level.
+**In short:** Ferrocrit is faster in every workload. The smallest gain is
+`GET /todos` with 20 rows.
 
 These are results from one small virtual machine. Expect the direction to hold
 elsewhere, not the exact numbers.
@@ -16,25 +16,25 @@ Medians of five paired trials of 8 seconds. Every response was 2xx.
 
 | Request | Siderite req/s | Ferrocrit req/s | Change | Server CPU per request |
 |---|---|---|---|---|
-| `GET /` (text) | 205,701 | 259,535 | +26 % * | 4.8 → 3.8 µs |
-| `GET /hello/world` (path) | 145,251 | 237,542 | +64 % | 6.9 → 4.2 µs |
-| `POST /echo` (JSON) | 95,301 | 228,075 | +139 % | 10.5 → 4.4 µs |
-| `GET /todos` (20 rows) | 36,705 | 37,118 | +1 % | 27.1 → 26.9 µs |
-| `GET /todos/1` (by key) | 49,173 | 76,157 | +55 % | 20.3 → 13.1 µs |
-| `POST /todos` (WAL, `NORMAL`) | 24,407 | 36,343 | +49 % | 36.5 → 22.9 µs |
-| `POST /todos` (WAL, `FULL`) | 13,144 | 33,624 | +156 % | 63.9 → 28.0 µs |
+| `GET /` (text) | 201,311 | 263,085 | +31 % * | 5.0 → 3.8 µs |
+| `GET /hello/world` (path) | 144,997 | 248,364 | +71 % | 6.9 → 4.0 µs |
+| `POST /echo` (JSON) | 96,657 | 244,177 | +153 % | 10.3 → 4.1 µs |
+| `GET /todos` (20 rows) | 37,300 | 40,167 | +8 % | 26.7 → 24.8 µs |
+| `GET /todos/1` (by key) | 48,400 | 86,304 | +78 % | 20.6 → 11.6 µs |
+| `POST /todos` (WAL, `NORMAL`) | 24,571 | 38,586 | +57 % | 36.5 → 21.5 µs |
+| `POST /todos` (WAL, `FULL`) | 14,219 | 36,238 | +155 % | 62.5 → 26.1 µs |
 
 \* `wrk` cannot send much more than this from one core, so the real gain may
 be larger.
 
 | Request | Siderite p99 | Ferrocrit p99 | Siderite peak memory | Ferrocrit peak memory |
 |---|---|---|---|---|
-| `GET /` | 0.21 ms | 0.23 ms | 7.1 MB | 4.1 MB |
-| `POST /echo` | 0.66 ms | 0.29 ms | 7.2 MB | 4.1 MB |
-| `GET /todos` | 1.11 ms | 1.55 ms | 11.3 MB | 9.6 MB |
-| `GET /todos/1` | 0.80 ms | 0.69 ms | 11.6 MB | 9.5 MB |
-| `POST /todos` (`NORMAL`) | 4.25 ms | 4.72 ms | 14.3 MB | 14.7 MB |
-| `POST /todos` (`FULL`) | 3.18 ms | 1.93 ms | 13.4 MB | 15.3 MB |
+| `GET /` | 0.21 ms | 0.18 ms | 7.2 MB | 5.3 MB |
+| `POST /echo` | 0.45 ms | 0.26 ms | 7.2 MB | 5.3 MB |
+| `GET /todos` | 0.94 ms | 0.93 ms | 11.2 MB | 10.2 MB |
+| `GET /todos/1` | 0.74 ms | 0.51 ms | 11.4 MB | 10.2 MB |
+| `POST /todos` (`NORMAL`) | 3.97 ms | 4.41 ms | 14.2 MB | 15.6 MB |
+| `POST /todos` (`FULL`) | 2.66 ms | 1.72 ms | 13.5 MB | 16.1 MB |
 
 ### Why flushed inserts are fast
 
@@ -48,23 +48,26 @@ insert, as in Siderite.
 
 ## In process
 
-The same models, inputs and queries as Siderite's Criterion suites.
+The same models, inputs and queries as Siderite's Criterion suites. Siderite's
+figures are from 2026-12-26.
 
 | Benchmark | Siderite | Ferrocrit | Ratio |
 |---|---|---|---|
-| `routing/static` | 695 ns | 88 ns | 7.9× faster |
-| `routing/path_param` | 852 ns | 162 ns | 5.3× faster |
-| `extract/json_validate_respond` | 2,526 ns | 606 ns | 4.2× faster |
-| `validation/parse_value/valid` | 8,793 ns | 2,509 ns | 3.5× faster |
-| `validation/parse_json/valid` | 12,509 ns | 4,470 ns | 2.8× faster |
-| `validation/parse_value/invalid_20_errors` | 7,806 ns | 3,689 ns | 2.1× faster |
-| `orm/queryset_build` | 895 ns | 151 ns | 5.9× faster |
-| `orm/compile/sqlite` | 337 ns | 193 ns | 1.7× faster |
-| `orm/compile/postgres` | 358 ns | 200 ns | 1.8× faster |
-| `orm/sqlite_fetch_100_rows` | 20.0 µs | 16.2 µs | 1.2× faster |
-| `orm/get_by_pk` | 1.75 µs | 0.68 µs | 2.6× faster |
+| `routing/static` | 695 ns | 103 ns | 6.7× faster |
+| `routing/path_param` | 852 ns | 172 ns | 4.9× faster |
+| `extract/json_validate_respond` | 2,526 ns | 612 ns | 4.1× faster |
+| `validation/parse_value/valid` | 8,793 ns | 2,352 ns | 3.7× faster |
+| `validation/parse_json/valid` | 12,509 ns | 4,223 ns | 3.0× faster |
+| `validation/parse_value/invalid_20_errors` | 7,806 ns | 3,590 ns | 2.2× faster |
+| `orm/queryset_build` | 895 ns | 161 ns | 5.6× faster |
+| `orm/compile/sqlite` | 337 ns | 173 ns | 1.9× faster |
+| `orm/compile/postgres` | 358 ns | 178 ns | 2.0× faster |
+| `orm/sqlite_fetch_100_rows` | 20.0 µs | 13.4 µs | 1.5× faster |
+| `orm/get_by_pk` | 1.75 µs | 0.65 µs | 2.7× faster |
 
 ## Two ways to reach SQLite
+
+This section and the next were measured on Blood 0.0.23.
 
 Ferrocrit first used Blood's `sql.sqlite` adapter, and every database workload
 was 15 to 52 % slower than in Siderite. The engine under it, `bsqlite`, was not
@@ -118,7 +121,7 @@ Running statements in place is an idea taken from the fork.
 - **Different timers.** Criterion reports a mean estimate; `bench/micro`
   reports the median of 50 samples.
 - **Overflow checks** stay on in Blood release builds and are off in Rust's.
-- **SQLite engines differ:** `bsqlite` 0.0.23 against the C library through
+- **SQLite engines differ:** `bsqlite` 0.0.24 against the C library through
   `rusqlite`. Both used WAL.
 
 ## Environment
@@ -128,7 +131,7 @@ Running statements in place is an idea taken from the fork.
 | CPU | Intel Xeon, 2 virtual cores |
 | System | Linux 6.18, ext4, 8 GB of memory |
 | Rust | 1.100.1, release profile, `-C target-cpu=x86-64-v3` |
-| Blood | 0.0.23, `blood build`, default CPU `x86-64-v3` |
+| Blood | 0.0.24, `blood build`, default CPU `x86-64-v3` |
 | Load generator | `wrk` 4.1.0, one thread |
 
 ## Run them again

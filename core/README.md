@@ -72,6 +72,11 @@ A session lives in a signed cookie. Clients can read it but not change it. An
 empty session deletes the cookie. `SessionConfig.secret` needs at least 32
 bytes; keep it out of the source code.
 
+**Logging out only deletes the browser's cookie.** The server keeps no list of
+sessions, so a stolen copy works until it expires, after 14 days by default. To
+end sessions at once, store a number with each user, put it in the session,
+compare both on every request, and change the stored one at logout.
+
 Cookies are `SameSite=Lax`, so other sites cannot send them with a `POST`.
 Never change data in a `GET` route.
 
