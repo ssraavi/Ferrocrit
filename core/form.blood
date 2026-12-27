@@ -183,9 +183,10 @@ priv fn read_parts(body: [u8], boundary: str) -> Option<Form> {
         // The blank line may follow at once, so it includes this line end.
         let blank = find_from(body, "\r\n\r\n", at) ?? return .None
         let start = blank + 4
+        let end = find_from(body, next_mark, at) ?? return .None
+        // Without a blank line, the next part would be taken for headers.
+        if end < blank { return .None }
         // An empty part has its mark right after the blank line.
-        let end = find_from(body, next_mark, start - 2)
-            ?? return .None
         let size = std.num.max(end, start) - start
         let head = std.bytes.to_str(body[at..blank]) ?? return .None
         add_part(mut form, head, body[start..start + size])?
@@ -253,6 +254,8 @@ test "damaged multipart bodies are refused" {
     assert parts("") is .None
     assert parts("--XX") is .None
     assert parts("--XX\r\n\r\nno name\r\n--XX--") is .None
+    let head = "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n"
+    assert parts("$head$head\r\n1\r\n--XX--") is .None
     let open = "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1"
     assert parts(open) is .None
     assert parts("--XX--") is .Some(_)
