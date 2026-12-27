@@ -5,21 +5,21 @@
 namespace bench.micro
 
 /// Line item nested inside [[Order]].
-@derive(ferrocrit.validation.Validate)
+@derive(ferro.validation.Validate)
 struct Line {
-    @ferrocrit.validation.Validate(min_length: 1, max_length: 64)
+    @ferro.validation.Validate(min_length: 1, max_length: 64)
     sku: str,
-    @ferrocrit.validation.Validate(ge: 1, le: 1000)
+    @ferro.validation.Validate(ge: 1, le: 1000)
     quantity: i64,
     note: Option<str>,
 }
 
 /// An order with string, numeric, optional and nested list fields.
-@derive(ferrocrit.validation.Validate)
+@derive(ferro.validation.Validate)
 struct Order {
-    @ferrocrit.validation.Validate(min_length: 1, max_length: 100)
+    @ferro.validation.Validate(min_length: 1, max_length: 100)
     customerName: str,
-    @ferrocrit.validation.Validate(ge: 0, le: 1000000)
+    @ferro.validation.Validate(ge: 0, le: 1000000)
     totalCents: i64,
     coupon: Option<str>,
     tags: Vec<str>,
@@ -49,11 +49,11 @@ fn order_json(valid: bool) -> str {
 }
 
 /// Request and response model of the extraction benchmark.
-@derive(ferrocrit.validation.Validate, std.Json)
+@derive(ferro.validation.Validate, std.Json)
 struct Item {
-    @ferrocrit.validation.Validate(min_length: 1, max_length: 100)
+    @ferro.validation.Validate(min_length: 1, max_length: 100)
     name: str,
-    @ferrocrit.validation.Validate(ge: 0, le: 1000)
+    @ferro.validation.Validate(ge: 0, le: 1000)
     quantity: i64,
     tags: Vec<str>,
     active: bool,
@@ -63,12 +63,12 @@ struct Item {
 const BODY: str = r#"{"name":"widget","quantity":25,"tags":["a","b","c","d"],"active":true}"#
 
 /// The routes of the routing and extraction benchmarks.
-layer Routes: ferrocrit.core.App {
-    fn info() -> ferrocrit.openapi.Info {
-        ferrocrit.openapi.Info { title: "Benchmark" }
+layer Routes: ferro.core.App {
+    fn info() -> ferro.openapi.Info {
+        ferro.openapi.Info { title: "Benchmark" }
     }
 
-    fn routes(mut api: ferrocrit.core.Api) {
+    fn routes(mut api: ferro.core.Api) {
         let ping = api.route(.Get, "/ping", "ping").returns_text(200)
         api.add(move ping)
         let user = api.route(.Get, "/users/{id}", "user")
@@ -82,16 +82,16 @@ layer Routes: ferrocrit.core.App {
     }
 
     fn handle(mut req: http.Request, route: u32) -> http.Response
-        fails { ferrocrit.core.ApiError } {
+        fails { ferro.core.ApiError } {
         match route {
-            0 => ferrocrit.core.text(200, "pong")
+            0 => ferro.core.text(200, "pong")
             1 => {
-                let id = ferrocrit.core.path<u32>(req, 0)?
-                ferrocrit.core.text(200, "$id")
+                let id = ferro.core.path<u32>(req, 0)?
+                ferro.core.text(200, "$id")
             }
             _ => {
-                let item = ferrocrit.core.json_body<Item>(req)?
-                ferrocrit.core.json(200, item)
+                let item = ferro.core.json_body<Item>(req)?
+                ferro.core.json(200, item)
             }
         }
     }
@@ -117,10 +117,10 @@ fn request_text(head: str, body: str) -> str {
 }
 
 /// Row type of the ORM benchmarks.
-@derive(ferrocrit.orm.Model)
-@ferrocrit.orm.Model(table: "widgets", ordering: "id")
+@derive(ferro.orm.Model)
+@ferro.orm.Model(table: "widgets", ordering: "id")
 struct Widget {
-    @ferrocrit.orm.Model(primary_key: true, auto: true)
+    @ferro.orm.Model(primary_key: true, auto: true)
     id: i64 = 0,
     name: str,
     price: i64,
@@ -134,13 +134,13 @@ const ROWS: i64 = 100
 const LOOKUP_ID: i64 = 50
 
 /// Creates and fills the benchmark table.
-fn seed() needs { ferrocrit.orm.Backend }
-    fails { ferrocrit.orm.Error, sql.Error } {
-    ferrocrit.orm.Backend.script(
-        ferrocrit.orm.create_table<Widget>(.Sqlite),
+fn seed() needs { ferro.orm.Backend }
+    fails { ferro.orm.Error, sql.Error } {
+    ferro.orm.Backend.script(
+        ferro.orm.create_table<Widget>(.Sqlite),
     )?
     for i in 0..ROWS {
-        let _ = ferrocrit.orm.objects<Widget>().create(Widget {
+        let _ = ferro.orm.objects<Widget>().create(Widget {
             name: "widget-$i",
             price: i,
             active: true,
@@ -149,10 +149,10 @@ fn seed() needs { ferrocrit.orm.Backend }
 }
 
 /// Builds the queryset of the construction and compilation benchmarks.
-fn build_query() -> ferrocrit.orm.QuerySet<Widget> {
-    ferrocrit.orm.objects<Widget>()
-        .filter(ferrocrit.orm.col("active").eq(true))
-        .filter(ferrocrit.orm.col("price").gt(10i64))
-        .order_by([ferrocrit.orm.col("price").desc()])
+fn build_query() -> ferro.orm.QuerySet<Widget> {
+    ferro.orm.objects<Widget>()
+        .filter(ferro.orm.col("active").eq(true))
+        .filter(ferro.orm.col("price").gt(10i64))
+        .order_by([ferro.orm.col("price").desc()])
         .limit(50)
 }

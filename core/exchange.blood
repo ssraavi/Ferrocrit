@@ -2,7 +2,7 @@
 ///
 /// `http.WorkerPool` does the same for services marked `shareable`. That
 /// would rule out `sql.Db`, so this pool runs `http.App` in forked tasks.
-namespace ferrocrit.core
+namespace ferro.core
 
 /// Most requests waiting for or running on one worker's blocking threads.
 /// Further ones are answered with 503.

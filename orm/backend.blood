@@ -1,5 +1,5 @@
 /// The database a queryset runs on.
-namespace ferrocrit.orm
+namespace ferro.orm
 
 /// Whether a statement only reads.
 ///
@@ -73,7 +73,7 @@ pub fn Cells.next<T: ColumnType>(mut cells: Cells) -> T from {}
 /// Runs querysets on any `sql.Db` layer.
 ///
 /// It is the way to use PostgreSQL, or to take part in a `sql.tx` through
-/// `sql.InTx`. For SQLite, `ferrocrit.sqlite` is faster.
+/// `sql.InTx`. For SQLite, `ferro.sqlite` is faster.
 pub layer OverSql: Backend needs { sql.Db } {
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
 

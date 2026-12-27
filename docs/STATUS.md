@@ -7,11 +7,11 @@ It targets Blood 0.0.23.
 
 | Package | Status |
 |---|---|
-| `ferrocrit.core` | Routing, extractors, problem documents, blocking routes, server |
-| `ferrocrit.validation` | Typed decoding, constraints, every error at once, JSON Schema |
-| `ferrocrit.openapi` | OpenAPI 3.1 document, Swagger UI and ReDoc |
-| `ferrocrit.orm` | Models, filters, ordering, limits, create, update and delete |
-| `ferrocrit.sqlite` | SQLite files and databases in memory |
+| `ferro.core` | Routing, extractors, problem documents, blocking routes, server |
+| `ferro.validation` | Typed decoding, constraints, every error at once, JSON Schema |
+| `ferro.openapi` | OpenAPI 3.1 document, Swagger UI and ReDoc |
+| `ferro.orm` | Models, filters, ordering, limits, create, update and delete |
+| `ferro.sqlite` | SQLite files and databases in memory |
 
 PostgreSQL is not ready: its SQL is tested as text only, never against a
 server.

@@ -192,9 +192,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=sorted(SUITES))
     parser.add_argument("--siderite", required=True, help="original URL")
-    parser.add_argument("--ferrocrit", required=True, help="port URL")
+    parser.add_argument("--ferro", required=True, help="port URL")
     args = parser.parse_args()
-    return 1 if run(args.siderite, args.ferrocrit, args.suite) else 0
+    return 1 if run(args.siderite, args.ferro, args.suite) else 0
 
 
 if __name__ == "__main__":

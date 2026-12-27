@@ -1,5 +1,5 @@
 /// Field constraints, checked on the decoded input value.
-namespace ferrocrit.validation
+namespace ferro.validation
 
 /// Bits of [[FieldSpec]]`.flags`: which constraints a field declares.
 pub const HAS_MIN_LENGTH: u64 = 1

@@ -1,7 +1,7 @@
 /// Renders plans as parameterized SQL.
 ///
 /// Equal plans produce equal text, so prepared statements are reused.
-namespace ferrocrit.orm
+namespace ferro.orm
 
 /// SQL text and the parameters its placeholders bind, in order.
 @derive(Eq, Show)

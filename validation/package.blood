@@ -1,6 +1,6 @@
-/// `ferrocrit.validation`: typed input decoding, coercion and JSON Schema.
+/// `ferro.validation`: typed input decoding, coercion and JSON Schema.
 Package {
-    name: "ferrocrit.validation"
+    name: "ferro.validation"
     version: "0.1.0"
     caps: []
 }

@@ -1,5 +1,5 @@
 /// Expressions used in filters, assignments and orderings.
-namespace ferrocrit.orm
+namespace ferro.orm
 
 /// Comparison and arithmetic operators.
 @derive(Copy, Eq, Show)

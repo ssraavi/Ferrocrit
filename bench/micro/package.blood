@@ -5,13 +5,13 @@ Package {
     entry: "bench.micro.main"
     deps: [
         Dep {
-            name: "ferrocrit.core"
+            name: "ferro.core"
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
-        Dep { name: "ferrocrit.openapi", caps: [] }
-        Dep { name: "ferrocrit.orm", caps: [.Clock] }
-        Dep { name: "ferrocrit.sqlite", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "ferrocrit.validation", caps: [] }
+        Dep { name: "ferro.openapi", caps: [] }
+        Dep { name: "ferro.orm", caps: [.Clock] }
+        Dep { name: "ferro.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "ferro.validation", caps: [] }
         Dep {
             name: "http"
             source: .Blood

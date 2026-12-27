@@ -293,7 +293,7 @@ def main() -> None:
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--siderite", type=Path, required=True)
-    parser.add_argument("--ferrocrit", type=Path, required=True)
+    parser.add_argument("--ferro", type=Path, required=True)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--seconds", type=int, default=8)
     parser.add_argument("--connections", type=int, default=32)
@@ -304,7 +304,7 @@ def main() -> None:
     args = parser.parse_args()
     bins = {
         "siderite": args.siderite.resolve(),
-        "ferrocrit": args.ferrocrit.resolve(),
+        "ferrocrit": args.ferro.resolve(),
     }
     report = {}
     if args.output.exists():

@@ -1,7 +1,7 @@
 /// The [[Model]] trait: how a struct maps to a table.
-namespace ferrocrit.orm
+namespace ferro.orm
 
-/// Settings of `@derive(ferrocrit.orm.Model)`.
+/// Settings of `@derive(ferro.orm.Model)`.
 ///
 /// `table` and `ordering` go on the struct; the others go on fields.
 pub struct ModelAttrs {
@@ -113,13 +113,13 @@ impl<T: ColumnType> ColumnType for Option<T> {
 ///
 /// Rows are decoded by position, in field order.
 @deriver(
-    ferrocrit.orm.derive_model,
-    attrs: ferrocrit.orm.ModelAttrs,
+    ferro.orm.derive_model,
+    attrs: ferro.orm.ModelAttrs,
     uses: [
-        ferrocrit.orm.assign,
-        ferrocrit.orm.Cells.next,
-        ferrocrit.orm.column_def,
-        ferrocrit.orm.parse_ordering,
+        ferro.orm.assign,
+        ferro.orm.Cells.next,
+        ferro.orm.column_def,
+        ferro.orm.parse_ordering,
     ],
 )
 pub trait Model {

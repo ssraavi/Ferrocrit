@@ -1,5 +1,5 @@
 /// Assembles an OpenAPI 3.1 document from described operations.
-namespace ferrocrit.openapi
+namespace ferro.openapi
 
 /// The OpenAPI version written to every document.
 pub const VERSION: str = "3.1.0"
@@ -59,7 +59,7 @@ priv const PROBLEM_SCHEMA: str = r#"{"type":"object","properties":{"type":{"type
 /// Collects operations that share one schema registry.
 pub struct Document {
     pub info: Info,
-    pub registry: ferrocrit.validation.SchemaRegistry,
+    pub registry: ferro.validation.SchemaRegistry,
     pub operations: Vec<Operation>,
 }
 
@@ -73,7 +73,7 @@ pub struct Document {
 pub fn Document.new(move info: Info) -> Document {
     Document {
         info,
-        registry: ferrocrit.validation.SchemaRegistry.new(),
+        registry: ferro.validation.SchemaRegistry.new(),
         operations: [],
     }
 }
@@ -223,7 +223,7 @@ priv fn push_operation(mut out: str, op: Operation) {
         out.push("\"Error (RFC 7807 problem details)\",")
         push_content(mut out, Content {
             media_type: "application/problem+json",
-            schema: ferrocrit.validation.schema_ref(PROBLEM),
+            schema: ferro.validation.schema_ref(PROBLEM),
         })
         out.push("}")
     }

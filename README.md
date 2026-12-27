@@ -7,18 +7,18 @@ routes, Pydantic-style validation, OpenAPI 3.1 and a Django-style ORM.
 > Do not use it in production. [What works and what doesn't](docs/STATUS.md)
 
 ```blood
-@derive(ferrocrit.validation.Validate, std.Json)
+@derive(ferro.validation.Validate, std.Json)
 struct Message {
-    @ferrocrit.validation.Validate(min_length: 1, max_length: 280)
+    @ferro.validation.Validate(min_length: 1, max_length: 280)
     message: str,
 }
 
-pub layer Hello: ferrocrit.core.App {
-    fn info() -> ferrocrit.openapi.Info {
-        ferrocrit.openapi.Info { title: "Hello", version: "1.0.0" }
+pub layer Hello: ferro.core.App {
+    fn info() -> ferro.openapi.Info {
+        ferro.openapi.Info { title: "Hello", version: "1.0.0" }
     }
 
-    fn routes(mut api: ferrocrit.core.Api) {
+    fn routes(mut api: ferro.core.Api) {
         let echo = api.route(.Post, "/echo", "echo")
             .body<Message>()
             .returns_json<Message>(200)
@@ -26,9 +26,9 @@ pub layer Hello: ferrocrit.core.App {
     }
 
     fn handle(mut req: http.Request, route: u32) -> http.Response
-        fails { ferrocrit.core.ApiError } {
-        let message = ferrocrit.core.json_body<Message>(req)?
-        ferrocrit.core.json(200, message)
+        fails { ferro.core.ApiError } {
+        let message = ferro.core.json_body<Message>(req)?
+        ferro.core.json(200, message)
     }
 }
 ```
@@ -50,11 +50,11 @@ curl 'http://127.0.0.1:8000/hello/world?shout=yes'
 
 | Package | Contents |
 |---|---|
-| [`ferrocrit.core`](core/README.md) | Routes, extractors, errors, server |
-| [`ferrocrit.validation`](validation/README.md) | Decoding, rules, JSON Schema |
-| [`ferrocrit.openapi`](openapi/README.md) | OpenAPI document and pages |
-| [`ferrocrit.orm`](orm/README.md) | Models, querysets, SQL compiler |
-| [`ferrocrit.sqlite`](sqlite/README.md) | SQLite backend on Blood's `bsqlite` |
+| [`ferro.core`](core/README.md) | Routes, extractors, errors, server |
+| [`ferro.validation`](validation/README.md) | Decoding, rules, JSON Schema |
+| [`ferro.openapi`](openapi/README.md) | OpenAPI document and pages |
+| [`ferro.orm`](orm/README.md) | Models, querysets, SQL compiler |
+| [`ferro.sqlite`](sqlite/README.md) | SQLite backend on Blood's `bsqlite` |
 
 `examples/hello_world` is the smallest application, and `bench/todo` is a CRUD
 API on SQLite.

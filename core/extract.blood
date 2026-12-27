@@ -1,7 +1,7 @@
 /// Typed request extraction and response helpers.
 ///
 /// Each extractor fails with an [[ApiError]] that lists every problem.
-namespace ferrocrit.core
+namespace ferro.core
 
 /// Media type of text responses.
 pub const TEXT: str = "text/plain; charset=utf-8"
@@ -10,14 +10,14 @@ pub const TEXT: str = "text/plain; charset=utf-8"
 pub const JSON: str = "application/json"
 
 /// Validates `input` and turns the recorded errors into a 422.
-priv fn validated<T: ferrocrit.validation.Validate>(
+priv fn validated<T: ferro.validation.Validate>(
     input: std.json.Value,
-    move ctx: ferrocrit.validation.Context,
+    move ctx: ferro.validation.Context,
 ) -> T from {} fails { ApiError } {
-    match (try ferrocrit.validation.parse_value<T>(input, mut ctx)) {
+    match (try ferro.validation.parse_value<T>(input, mut ctx)) {
         .Ok(value) => value,
         .Err(_) => {
-            let errors = ferrocrit.validation.errors_json(ctx.errors())
+            let errors = ferro.validation.errors_json(ctx.errors())
             fail ApiError.unprocessable(errors)
         }
     }
@@ -31,7 +31,7 @@ priv fn validated<T: ferrocrit.validation.Validate>(
 /// Returns:
 ///     The model; fails with 415 for another media type and 422 for
 ///     malformed or invalid JSON.
-pub fn json_body<T: ferrocrit.validation.Validate>(req: http.Request) -> T
+pub fn json_body<T: ferro.validation.Validate>(req: http.Request) -> T
     from {} fails { ApiError } {
     if !is_json(req.header("Content-Type") ?? "") {
         fail ApiError.new(
@@ -46,7 +46,7 @@ pub fn json_body<T: ferrocrit.validation.Validate>(req: http.Request) -> T
             "Failed to parse the request body as JSON: ${problem.format()}",
         ),
     }
-    validated<T>(input, ferrocrit.validation.Context.for_json("body"))?
+    validated<T>(input, ferro.validation.Context.for_json("body"))?
 }
 
 /// Returns whether a `Content-Type` is JSON or a `+json` subtype.
@@ -67,7 +67,7 @@ priv fn is_json(content_type: str) -> bool {
 ///
 /// Returns:
 ///     The model; fails with 422.
-pub fn query<T: ferrocrit.validation.Validate>(req: http.Request) -> T from {}
+pub fn query<T: ferro.validation.Validate>(req: http.Request) -> T from {}
     fails { ApiError } {
     let raw = std.bytes.to_str(req.query()) ?? fail ApiError.invalid(
         "query",
@@ -75,7 +75,7 @@ pub fn query<T: ferrocrit.validation.Validate>(req: http.Request) -> T from {}
         "query string is not valid UTF-8",
     )
     let input = query_value(raw)?
-    validated<T>(input, ferrocrit.validation.Context.for_text("query"))?
+    validated<T>(input, ferro.validation.Context.for_text("query"))?
 }
 
 /// Parses `a=1&a=2&b=x` into a JSON object.
@@ -120,7 +120,7 @@ priv fn seen_before(pairs: [(str, str)], index: u64) -> bool {
 ///
 /// Returns:
 ///     The parameter; fails with 422 when it does not convert.
-pub fn path<T: ferrocrit.validation.Validate>(req: http.Request, index: u64)
+pub fn path<T: ferro.validation.Validate>(req: http.Request, index: u64)
     -> T from {} fails { ApiError } {
     let raw = req.param(index) ?? fail ApiError.invalid(
         "path",
@@ -135,9 +135,9 @@ pub fn path<T: ferrocrit.validation.Validate>(req: http.Request, index: u64)
             "path parameter is not valid percent-encoded UTF-8",
         ),
     }
-    let ctx = ferrocrit.validation.Context.for_text("path")
+    let ctx = ferro.validation.Context.for_text("path")
     let input = std.json.Value.Str { value: text.clone() }
-    let value = try ferrocrit.validation.parse_value<T>(input, mut ctx)
+    let value = try ferro.validation.parse_value<T>(input, mut ctx)
     value.ok() ?? fail ApiError.invalid(
         "path",
         "path_invalid",

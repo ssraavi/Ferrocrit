@@ -12,7 +12,7 @@ priv fn body_of(response: http.Response) -> str {
 }
 
 test "routes extract and answer" {
-    provide { Hello, ferrocrit.core.Adapter } {
+    provide { Hello, ferro.core.Adapter } {
         assert body_of(http.call(.Get, "/")) == "Hello, ferrocrit!"
         assert body_of(http.call(.Get, "/hello/a%20b")) == "Hello, a b!"
         assert body_of(http.call(.Get, "/hello/caf%C3%A9?shout=1"))
@@ -24,10 +24,10 @@ test "routes extract and answer" {
 }
 
 test "problems name the location and code" {
-    provide { Hello, ferrocrit.core.Adapter } {
+    provide { Hello, ferro.core.Adapter } {
         let invalid = post(r#"{"message":5}"#)
         assert invalid.status == 422
-        assert invalid.content_type == ferrocrit.core.PROBLEM_JSON
+        assert invalid.content_type == ferro.core.PROBLEM_JSON
         assert body_of(invalid).contains(
             r#""errors":[{"location":["body","message"],"code":"string_type","message":"expected a string, got number"}]"#,
         )
@@ -39,10 +39,10 @@ test "problems name the location and code" {
 }
 
 test "unmatched requests answer 404 and 405" {
-    provide { Hello, ferrocrit.core.Adapter } {
+    provide { Hello, ferro.core.Adapter } {
         let missing = http.call(.Get, "/nope")
         assert missing.status == 404
-        assert missing.content_type == ferrocrit.core.PROBLEM_JSON
+        assert missing.content_type == ferro.core.PROBLEM_JSON
         let wrong = http.call(.Delete, "/echo")
         assert wrong.status == 405
         assert wrong.header("Allow") is .Some(allow) && allow == "POST"
@@ -50,9 +50,9 @@ test "unmatched requests answer 404 and 405" {
 }
 
 test "documentation routes serve the document" {
-    provide { Hello, ferrocrit.core.Adapter } {
+    provide { Hello, ferro.core.Adapter } {
         let served = body_of(http.call(.Get, "/openapi.json"))
-        assert served == ferrocrit.core.openapi_json()?
+        assert served == ferro.core.openapi_json()?
         assert served.contains("\"operationId\":\"hello\"")
         assert http.call(.Get, "/docs").status == 200
         assert http.call(.Get, "/redoc").status == 200

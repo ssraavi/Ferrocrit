@@ -1,5 +1,5 @@
 /// JSON Schema generation shared by validation and OpenAPI.
-namespace ferrocrit.validation
+namespace ferro.validation
 
 /// Prefix of references into an OpenAPI document's components.
 priv const REF_PREFIX: str = "#/components/schemas/"

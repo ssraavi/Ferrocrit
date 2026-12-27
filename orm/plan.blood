@@ -1,5 +1,5 @@
 /// A `SELECT`, described independently of the database that runs it.
-namespace ferrocrit.orm
+namespace ferro.orm
 
 /// The parts of a query on one table.
 @derive(Eq, Show)

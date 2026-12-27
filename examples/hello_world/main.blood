@@ -2,10 +2,10 @@
 namespace examples.hello_world
 
 /// Query of the greeting route.
-@derive(ferrocrit.validation.Validate, Copy)
+@derive(ferro.validation.Validate, Copy)
 struct Greeting { shout: Option<bool> }
 
-@derive(ferrocrit.validation.Validate, std.Json, Eq, Show)
+@derive(ferro.validation.Validate, std.Json, Eq, Show)
 struct Message { message: str }
 
 /// Route numbers, in the order `Hello.routes` adds them.
@@ -13,12 +13,12 @@ priv const INDEX: u32 = 0
 priv const HELLO: u32 = 1
 
 /// The application.
-pub layer Hello: ferrocrit.core.App {
-    fn info() -> ferrocrit.openapi.Info {
-        ferrocrit.openapi.Info { title: "Hello World", version: "1.0.0" }
+pub layer Hello: ferro.core.App {
+    fn info() -> ferro.openapi.Info {
+        ferro.openapi.Info { title: "Hello World", version: "1.0.0" }
     }
 
-    fn routes(mut api: ferrocrit.core.Api) {
+    fn routes(mut api: ferro.core.Api) {
         let index = api.route(.Get, "/", "index")
             .summary("Plain-text greeting.")
             .returns_text(200)
@@ -39,9 +39,9 @@ pub layer Hello: ferrocrit.core.App {
     }
 
     fn handle(mut req: http.Request, route: u32) -> http.Response
-        fails { ferrocrit.core.ApiError } {
+        fails { ferro.core.ApiError } {
         match route {
-            INDEX => ferrocrit.core.text(200, "Hello, ferrocrit!")
+            INDEX => ferro.core.text(200, "Hello, ferrocrit!")
             HELLO => hello(req)?
             _ => echo(req)?
         }
@@ -50,18 +50,18 @@ pub layer Hello: ferrocrit.core.App {
 
 /// Greets somebody by name, loudly when `shout` is set.
 priv fn hello(req: http.Request) -> http.Response
-    fails { ferrocrit.core.ApiError } {
-    let name = ferrocrit.core.path<str>(req, 0)?
-    let greeting = ferrocrit.core.query<Greeting>(req)?
+    fails { ferro.core.ApiError } {
+    let name = ferro.core.path<str>(req, 0)?
+    let greeting = ferro.core.query<Greeting>(req)?
     let text = "Hello, $name!"
     let loud = greeting.shout ?? false
-    ferrocrit.core.text(200, if loud { std.text.upper(text) } else { text })
+    ferro.core.text(200, if loud { std.text.upper(text) } else { text })
 }
 
 /// Sends the posted message back.
 priv fn echo(req: http.Request) -> http.Response
-    fails { ferrocrit.core.ApiError } {
-    ferrocrit.core.json(200, ferrocrit.core.json_body<Message>(req)?)
+    fails { ferro.core.ApiError } {
+    ferro.core.json(200, ferro.core.json_body<Message>(req)?)
 }
 
 /// Serves on `127.0.0.1`, on the port given as the first argument.
@@ -74,13 +74,13 @@ pub fn main() -> u8 {
             } else {
                 8000
             }
-            provide { Hello, ferrocrit.core.Adapter } {
+            provide { Hello, ferro.core.Adapter } {
                 std.sys.Stdio.eprintln("Serving on http://127.0.0.1:$port")
-                ferrocrit.core.serve(ferrocrit.core.ServeConfig { port })?
+                ferro.core.serve(ferro.core.ServeConfig { port })?
             }
             0
         } catch {
-            ferrocrit.core.ServeError.Io(_) => {
+            ferro.core.ServeError.Io(_) => {
                 std.sys.Stdio.eprintln("Cannot serve; is the port in use?")
                 1
             }

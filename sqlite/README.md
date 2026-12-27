@@ -1,19 +1,19 @@
-# ferrocrit.sqlite
+# ferro.sqlite
 
-Runs `ferrocrit.orm` querysets on
+Runs `ferro.orm` querysets on
 [`bsqlite`](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/bsqlite/README.md),
 the SQLite engine that Blood's authors wrote in Blood. It reads and writes
 ordinary SQLite 3 files.
 
 ```blood
-let options = ferrocrit.sqlite.OpenOptions { synchronous: .Full }
-provide { ferrocrit.sqlite.Open("app.db", options) } {
-    ferrocrit.orm.Backend.script(ferrocrit.orm.create_table<User>(.Sqlite))?
-    let users = ferrocrit.orm.objects<User>().all()?
+let options = ferro.sqlite.OpenOptions { synchronous: .Full }
+provide { ferro.sqlite.Open("app.db", options) } {
+    ferro.orm.Backend.script(ferro.orm.create_table<User>(.Sqlite))?
+    let users = ferro.orm.objects<User>().all()?
 }
 ```
 
-In tests, `provide { std.sys.Clock.Live, ferrocrit.sqlite.Memory }` gives each
+In tests, `provide { std.sys.Clock.Live, ferro.sqlite.Memory }` gives each
 test its own empty database.
 
 ## Options
@@ -41,7 +41,7 @@ Files use write-ahead logging, and foreign keys are enforced.
 ## Your own SQL
 
 ```blood
-let cells = ferrocrit.orm.Backend.fetch(
+let cells = ferro.orm.Backend.fetch(
     .Read,
     "SELECT count(*), max(id) FROM users WHERE age > ?",
     [sql.int(18)],
@@ -55,7 +55,7 @@ Pass `.Write` for a statement that changes data and returns rows.
 ## Limits
 
 - There are no transactions across statements. Use `sql.sqlite` with
-  `ferrocrit.orm.OverSql` and `sql.tx` for those.
+  `ferro.orm.OverSql` and `sql.tx` for those.
 - `bsqlite` is pre-alpha. It has no `WITH RECURSIVE`, `RIGHT` or `FULL` joins,
   `ATTACH`, `EXPLAIN` or loadable extensions, among others. Keep backups.
 - A write that waits for the disk holds up its worker's event loop, unless its

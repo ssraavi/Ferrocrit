@@ -1,11 +1,11 @@
 /// Queryset tests against in-memory SQLite.
-namespace ferrocrit.orm
+namespace ferro.orm
 
 /// The model the tests store.
-@derive(ferrocrit.orm.Model, Eq, Show)
-@ferrocrit.orm.Model(table: "widgets", ordering: "id")
+@derive(ferro.orm.Model, Eq, Show)
+@ferro.orm.Model(table: "widgets", ordering: "id")
 struct Widget {
-    @ferrocrit.orm.Model(primary_key: true, auto: true)
+    @ferro.orm.Model(primary_key: true, auto: true)
     id: i64 = 0,
     name: str,
     price: i64,

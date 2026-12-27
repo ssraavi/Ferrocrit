@@ -1,5 +1,5 @@
 /// One connection with its prepared statements.
-namespace ferrocrit.sqlite
+namespace ferro.sqlite
 
 /// Prepared statements kept per connection.
 priv const MAX_STATEMENTS: u64 = 64
@@ -104,7 +104,7 @@ priv fn empty_slot(mut connection: Connection, slot: u64)
 /// Returns:
 ///     The rows; none for a statement that returns nothing.
 priv fn run(mut connection: Connection, text: str, params: [sql.Val])
-    -> ferrocrit.orm.Cells
+    -> ferro.orm.Cells
     needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     // `CURRENT_TIMESTAMP` and `'now'` read the time set here.
     connection.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
@@ -136,7 +136,7 @@ priv fn drain(
     mut statement: bsqlite.Statement,
     mut db: bsqlite.Database,
     params: [sql.Val],
-) -> ferrocrit.orm.Cells needs { std.sys.Fs } fails { sql.Error } {
+) -> ferro.orm.Cells needs { std.sys.Fs } fails { sql.Error } {
     if params.len() != statement.parameter_count().to_u64() {
         fail sql.Error.Usage
     }
@@ -157,7 +157,7 @@ priv fn drain(
     }
     let width = statement.column_count().to_u64()
     statement.reset(mut db) catch { problem => fail error_of(db, problem) }
-    ferrocrit.orm.Cells.new(width, move values)
+    ferro.orm.Cells.new(width, move values)
 }
 
 /// Advances a statement by one row.

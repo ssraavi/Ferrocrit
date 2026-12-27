@@ -77,11 +77,11 @@ the reason. These are single statements on a file in WAL mode, one core:
 | Insert, `RETURNING` | 11 µs | 14 to 15 µs | 23.5 µs |
 
 For every query the adapter reads the column names again, converts each cell
-twice and builds an index of the columns. `ferrocrit.sqlite` skips that. It
+twice and builds an index of the columns. `ferro.sqlite` skips that. It
 keeps prepared statements, runs them where they are stored, and decodes rows
 by position.
 
-| HTTP workload | Through `sql.sqlite` | `ferrocrit.sqlite` |
+| HTTP workload | Through `sql.sqlite` | `ferro.sqlite` |
 |---|---|---|
 | `GET /todos` | 29,200 req/s | 37,118 req/s |
 | `GET /todos/1` | 39,360 req/s | 76,157 req/s |
@@ -148,7 +148,7 @@ blood build bench.todo.main -o build/todo
 blood build bench.micro.main -o build/micro
 build/micro
 python3 bench/http_bench.py --siderite ../siderite/target/release \
-  --ferrocrit build --output results.json
+  --ferro build --output results.json
 ```
 
 The HTTP runner needs `wrk`, `taskset` and two cores. It checks that every

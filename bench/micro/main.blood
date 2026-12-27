@@ -91,8 +91,8 @@ priv fn bench_validation() needs { std.sys.Stdio }
 
 /// Validates an order; returns its line count, or its error count.
 priv fn read_order(input: std.json.Value) -> u64 {
-    let ctx = ferrocrit.validation.Context.for_json("")
-    match (try ferrocrit.validation.parse_value<Order>(input, mut ctx)) {
+    let ctx = ferro.validation.Context.for_json("")
+    match (try ferro.validation.parse_value<Order>(input, mut ctx)) {
         .Ok(order) => order.lines.len(),
         .Err(_) => ctx.error_count(),
     }
@@ -143,8 +143,8 @@ priv fn answer(router: http.Router, text: str) -> u64 needs { http.App } {
 ///
 /// Args:
 ///     prefix: Starts the benchmark names.
-priv fn bench_reads(prefix: str) needs { ferrocrit.orm.Backend, std.sys.Stdio }
-    fails { std.sys.IoError, sql.Error, ferrocrit.orm.Error } {
+priv fn bench_reads(prefix: str) needs { ferro.orm.Backend, std.sys.Stdio }
+    fails { std.sys.IoError, sql.Error, ferro.orm.Error } {
     seed()?
     assert fetch_all() == 100
     assert fetch_one() == 49
@@ -166,23 +166,23 @@ priv fn bench_queries() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 /// Compiles a queryset and returns the length of its SQL.
 priv fn compile_length(
-    set: ferrocrit.orm.QuerySet<Widget>,
+    set: ferro.orm.QuerySet<Widget>,
     dialect: sql.Dialect,
 ) -> u64 {
-    let query = ferrocrit.orm.compile_select(set.plan(), dialect) ?? return 0
+    let query = ferro.orm.compile_select(set.plan(), dialect) ?? return 0
     query.text.len()
 }
 
 /// Fetches every widget and returns how many there are.
-priv fn fetch_all() -> u64 needs { ferrocrit.orm.Backend } {
-    let rows = ferrocrit.orm.objects<Widget>().all() ?? return 0
+priv fn fetch_all() -> u64 needs { ferro.orm.Backend } {
+    let rows = ferro.orm.objects<Widget>().all() ?? return 0
     rows.len()
 }
 
 /// Fetches one widget by key and returns its price.
-priv fn fetch_one() -> u64 needs { ferrocrit.orm.Backend } {
-    let by_id = ferrocrit.orm.col("id").eq(LOOKUP_ID.black_box())
-    let row = ferrocrit.orm.objects<Widget>().get(by_id) ?? return 0
+priv fn fetch_one() -> u64 needs { ferro.orm.Backend } {
+    let by_id = ferro.orm.col("id").eq(LOOKUP_ID.black_box())
+    let row = ferro.orm.objects<Widget>().get(by_id) ?? return 0
     row.price.to_u64()
 }
 
@@ -191,10 +191,10 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             bench_validation()?
-            provide { Routes, ferrocrit.core.Adapter } { bench_requests()? }
+            provide { Routes, ferro.core.Adapter } { bench_requests()? }
             bench_queries()?
-            provide { ferrocrit.sqlite.Memory } { bench_reads("orm")? }
-            provide { sql.sqlite.Memory, ferrocrit.orm.OverSql } {
+            provide { ferro.sqlite.Memory } { bench_reads("orm")? }
+            provide { sql.sqlite.Memory, ferro.orm.OverSql } {
                 bench_reads("orm_over_sql")?
             }
             0

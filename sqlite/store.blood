@@ -1,5 +1,5 @@
 /// One writer and several readers over the same database.
-namespace ferrocrit.sqlite
+namespace ferro.sqlite
 
 /// When a commit reaches the disk.
 @derive(Copy, Eq, Show)
@@ -165,7 +165,7 @@ priv fn write_in(
 
 /// Runs a query on an idle reader, or on the writer when there is none.
 priv fn read(store: Store, text: str, params: [sql.Val])
-    -> ferrocrit.orm.Cells
+    -> ferro.orm.Cells
     needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     match move take_reader(store) {
         .Some(slot) => {

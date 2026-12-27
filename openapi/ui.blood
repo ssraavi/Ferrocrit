@@ -2,7 +2,7 @@
 ///
 /// Assets load from jsDelivr; the pages embed only the escaped document URL
 /// and title.
-namespace ferrocrit.openapi
+namespace ferro.openapi
 
 /// Escapes text for HTML content and attributes.
 priv fn escape(text: str) -> str {

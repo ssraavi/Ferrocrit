@@ -1,22 +1,22 @@
-# ferrocrit.validation
+# ferro.validation
 
 Decodes untrusted input into typed structs, reports every problem at once and
 describes the same rules as JSON Schema.
 
 ```blood
-@derive(ferrocrit.validation.Validate)
-@ferrocrit.validation.Validate(extra_forbid: true, str_strip_whitespace: true)
+@derive(ferro.validation.Validate)
+@ferro.validation.Validate(extra_forbid: true, str_strip_whitespace: true)
 struct Signup {
-    @ferrocrit.validation.Validate(alias: "login", min_length: 2)
+    @ferro.validation.Validate(alias: "login", min_length: 2)
     user: str,
-    @ferrocrit.validation.Validate(ge: 18)
+    @ferro.validation.Validate(ge: 18)
     age: Option<u8>,
     plan: str = "free",
 }
 
-let ctx = ferrocrit.validation.Context.for_json("body")
+let ctx = ferro.validation.Context.for_json("body")
 let input = std.json.Value.parse(text)?
-let signup = ferrocrit.validation.parse_value<Signup>(input, mut ctx)?
+let signup = ferro.validation.parse_value<Signup>(input, mut ctx)?
 ```
 
 When `parse_value` fails, `ctx.errors()` holds the located errors.

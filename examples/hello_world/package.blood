@@ -5,11 +5,11 @@ Package {
     entry: "examples.hello_world.main"
     deps: [
         Dep {
-            name: "ferrocrit.core"
+            name: "ferro.core"
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
-        Dep { name: "ferrocrit.openapi", caps: [] }
-        Dep { name: "ferrocrit.validation", caps: [] }
+        Dep { name: "ferro.openapi", caps: [] }
+        Dep { name: "ferro.validation", caps: [] }
         Dep {
             name: "http"
             source: .Blood

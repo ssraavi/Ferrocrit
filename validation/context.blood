@@ -1,5 +1,5 @@
 /// State carried through one validation run.
-namespace ferrocrit.validation
+namespace ferro.validation
 
 /// Input transforms and strictness of one model.
 ///

@@ -1,11 +1,11 @@
-/// `ferrocrit.core`: applications, extractors, errors and the HTTP server.
+/// `ferro.core`: applications, extractors, errors and the HTTP server.
 Package {
-    name: "ferrocrit.core"
+    name: "ferro.core"
     version: "0.1.0"
     deps: [
-        Dep { name: "ferrocrit.openapi", caps: [] }
-        Dep { name: "ferrocrit.orm", caps: [.Clock] }
-        Dep { name: "ferrocrit.validation", caps: [] }
+        Dep { name: "ferro.openapi", caps: [] }
+        Dep { name: "ferro.orm", caps: [.Clock] }
+        Dep { name: "ferro.validation", caps: [] }
         Dep {
             name: "http"
             source: .Blood

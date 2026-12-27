@@ -1,7 +1,7 @@
 /// The [[Validate]] trait and its implementations for standard types.
-namespace ferrocrit.validation
+namespace ferro.validation
 
-/// Header and field settings of `@derive(ferrocrit.validation.Validate)`.
+/// Header and field settings of `@derive(ferro.validation.Validate)`.
 ///
 /// `alias` and the constraints apply to fields; `strict`, `extra_forbid`
 /// and the `str_` transforms apply to the model.
@@ -26,20 +26,20 @@ pub struct ValidateAttrs {
 ///
 /// One pass checks and decodes, so an accepted value is ready to use.
 @deriver(
-    ferrocrit.validation.derive_validate,
-    attrs: ferrocrit.validation.ValidateAttrs,
+    ferro.validation.derive_validate,
+    attrs: ferro.validation.ValidateAttrs,
     uses: [
         std.Option,
-        ferrocrit.validation.FieldSpec,
-        ferrocrit.validation.ModelConfig,
-        ferrocrit.validation.describe_field,
-        ferrocrit.validation.enter_model,
-        ferrocrit.validation.leave_model,
-        ferrocrit.validation.model_schema,
-        ferrocrit.validation.read_field,
-        ferrocrit.validation.read_present,
-        ferrocrit.validation.replace_default,
-        ferrocrit.validation.take,
+        ferro.validation.FieldSpec,
+        ferro.validation.ModelConfig,
+        ferro.validation.describe_field,
+        ferro.validation.enter_model,
+        ferro.validation.leave_model,
+        ferro.validation.model_schema,
+        ferro.validation.read_field,
+        ferro.validation.read_present,
+        ferro.validation.replace_default,
+        ferro.validation.take,
     ],
 )
 pub trait Validate {

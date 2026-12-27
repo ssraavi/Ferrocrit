@@ -1,5 +1,5 @@
 /// Structured validation errors with Pydantic-style location paths.
-namespace ferrocrit.validation
+namespace ferro.validation
 
 /// One segment of a field location path.
 ///

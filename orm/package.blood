@@ -1,6 +1,6 @@
-/// `ferrocrit.orm`: models, expressions, lazy querysets and their backend.
+/// `ferro.orm`: models, expressions, lazy querysets and their backend.
 Package {
-    name: "ferrocrit.orm"
+    name: "ferro.orm"
     version: "0.1.0"
     deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
     test_deps: [

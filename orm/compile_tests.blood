@@ -1,5 +1,5 @@
 /// Tests of the SQL text for SQLite and PostgreSQL.
-namespace ferrocrit.orm
+namespace ferro.orm
 
 /// Selects from the table the original tests use.
 priv fn posts() -> Plan { Plan.from_table("posts") }

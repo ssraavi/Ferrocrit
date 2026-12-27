@@ -2,7 +2,7 @@
 ///
 /// Building a queryset touches no database. The terminal functions (`all`,
 /// `get`, `create`, ...) compile it once and run one statement.
-namespace ferrocrit.orm
+namespace ferro.orm
 
 /// Why an ORM operation failed.
 @derive(Copy, Eq, Show)

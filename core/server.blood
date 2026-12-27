@@ -3,7 +3,7 @@
 /// Each worker owns a listener on the same port and the kernel spreads
 /// connections.
 /// Next to each worker, a few threads run the handlers of blocking routes.
-namespace ferrocrit.core
+namespace ferro.core
 
 /// Largest accepted request body: 2 MiB.
 pub const MAX_BODY: u64 = 2_097_152

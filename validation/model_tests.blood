@@ -1,13 +1,13 @@
 /// Tests of a model that uses most rules.
-namespace ferrocrit.validation
+namespace ferro.validation
 
 /// A sign-up form.
-@derive(ferrocrit.validation.Validate, Eq, Show)
-@ferrocrit.validation.Validate(extra_forbid: true, str_strip_whitespace: true)
+@derive(ferro.validation.Validate, Eq, Show)
+@ferro.validation.Validate(extra_forbid: true, str_strip_whitespace: true)
 struct Signup {
-    @ferrocrit.validation.Validate(alias: "login", min_length: 2)
+    @ferro.validation.Validate(alias: "login", min_length: 2)
     userName: str,
-    @ferrocrit.validation.Validate(ge: 18)
+    @ferro.validation.Validate(ge: 18)
     age: Option<u8>,
     tags: Vec<str>,
 }
@@ -46,19 +46,19 @@ test "every error is reported with input locations" {
 }
 
 /// A nested model with defaults and text transforms.
-@derive(ferrocrit.validation.Validate, Eq, Show)
-@ferrocrit.validation.Validate(str_to_lower: true)
+@derive(ferro.validation.Validate, Eq, Show)
+@ferro.validation.Validate(str_to_lower: true)
 struct Account {
-    @ferrocrit.validation.Validate(email: true)
+    @ferro.validation.Validate(email: true)
     email: str,
-    @ferrocrit.validation.Validate(gt: 0, lt: 10, multiple_of: 3)
+    @ferro.validation.Validate(gt: 0, lt: 10, multiple_of: 3)
     level: i64 = 3,
     owner: Option<Signup>,
 }
 
 /// A model that refuses coercion.
-@derive(ferrocrit.validation.Validate, Copy, Eq, Show)
-@ferrocrit.validation.Validate(strict: true)
+@derive(ferro.validation.Validate, Copy, Eq, Show)
+@ferro.validation.Validate(strict: true)
 struct Strict { count: i64, on: bool }
 
 /// Reads one value of type `T` and returns its first error message.

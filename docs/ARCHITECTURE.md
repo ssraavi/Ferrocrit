@@ -4,15 +4,15 @@
 
 ```mermaid
 flowchart TD
-    app[Your application] --> core[ferrocrit.core]
-    app --> orm[ferrocrit.orm]
-    app --> validation[ferrocrit.validation]
-    core --> openapi[ferrocrit.openapi]
+    app[Your application] --> core[ferro.core]
+    app --> orm[ferro.orm]
+    app --> validation[ferro.validation]
+    core --> openapi[ferro.openapi]
     core --> orm
     core --> validation
     core --> http[pkg/http]
     openapi --> validation
-    app --> sqlite[ferrocrit.sqlite]
+    app --> sqlite[ferro.sqlite]
     sqlite --> orm
     sqlite --> bsqlite[pkg/bsqlite]
     orm --> sql[pkg/sql]
@@ -20,11 +20,11 @@ flowchart TD
 
 | Package | Responsibility | Host access |
 |---|---|---|
-| `ferrocrit.validation` | Decode, coerce and check input; JSON Schema | None |
-| `ferrocrit.openapi` | OpenAPI 3.1 document and documentation pages | None |
-| `ferrocrit.orm` | Models, expressions, SQL compiler, querysets | Clock, through `sql` |
-| `ferrocrit.sqlite` | Connections and prepared statements on `bsqlite` | Files and clock |
-| `ferrocrit.core` | Routes, extractors, problem documents, server | Network and scheduler |
+| `ferro.validation` | Decode, coerce and check input; JSON Schema | None |
+| `ferro.openapi` | OpenAPI 3.1 document and documentation pages | None |
+| `ferro.orm` | Models, expressions, SQL compiler, querysets | Clock, through `sql` |
+| `ferro.sqlite` | Connections and prepared statements on `bsqlite` | Files and clock |
+| `ferro.core` | Routes, extractors, problem documents, server | Network and scheduler |
 
 ## A request
 
@@ -42,14 +42,14 @@ operation ids stop the server before it listens.
 
 ## Derives
 
-`@derive(ferrocrit.validation.Validate)` writes three functions:
+`@derive(ferro.validation.Validate)` writes three functions:
 
 - `read` reads every field into an `Option`, reports unknown keys, and only
   then unwraps. One response therefore lists all errors, in field order.
 - `describe` adds each field to an object schema.
 - `schema` registers the model once and returns a `$ref`.
 
-`@derive(ferrocrit.orm.Model)` writes the table name, key, columns, default
+`@derive(ferro.orm.Model)` writes the table name, key, columns, default
 ordering, insert values and a decoder that reads cells by position. Both
 refuse invalid attributes at compile time.
 
@@ -62,11 +62,11 @@ statement cache is reused.
 
 Statements run on a `Backend` service with two implementations:
 
-- `ferrocrit.sqlite.Open` keeps one writer and opens readers when needed. The
+- `ferro.sqlite.Open` keeps one writer and opens readers when needed. The
   reader used last is reused first. Writes that wait for each other share one
   commit. If one of them fails, the group is rolled back and each runs again on
   its own, so a failure affects only its own statement.
-- `ferrocrit.orm.OverSql` runs on any `sql.Db` layer.
+- `ferro.orm.OverSql` runs on any `sql.Db` layer.
 
 ## Serving
 
