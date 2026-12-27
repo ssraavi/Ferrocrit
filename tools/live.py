@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -77,15 +78,22 @@ class Server:
 class WebSocket:
     """A small WebSocket client."""
 
-    def __init__(self, port, path, origin=None):
+    def __init__(self, port, path, origin=None, window=None):
         """Connects and sends the handshake.
 
         Args:
             port: Port of the server.
             path: Path of the route.
             origin: Value of the ``Origin`` header, if any.
+            window: Size of the receive buffer; the system's by default.
         """
-        self.socket = socket.create_connection((HOST, port), 10)
+        self.socket = socket.socket()
+        self.socket.settimeout(10)
+        if window:
+            self.socket.setsockopt(
+                socket.SOL_SOCKET, socket.SO_RCVBUF, window
+            )
+        self.socket.connect((HOST, port))
         key = base64.b64encode(os.urandom(16)).decode()
         lines = [
             f"GET {path} HTTP/1.1",
@@ -283,6 +291,55 @@ def check_sockets(server, login):
     return peers[1]
 
 
+def resident_mb(process):
+    """Returns the memory that a process uses, in megabytes."""
+    status = pathlib.Path(f"/proc/{process.pid}/status").read_text()
+    return int(re.search(r"VmRSS:\s+(\d+)", status)[1]) // 1024
+
+
+def send_ahead(peer, message, total, received):
+    """Sends echoes and stays about 6 MB ahead of the reader.
+
+    Args:
+        peer: The connection.
+        message: The encoded frame.
+        total: How often to send it.
+        received: One number, the bytes that the reader has taken.
+    """
+    for i in range(total):
+        while i * len(message) - received[0] > 6_400_000:
+            time.sleep(0.0005)
+        peer.socket.sendall(message)
+
+
+def check_slow_reader(server):
+    """Checks that a client that never catches up costs no memory.
+
+    The client echoes 400 MB and leaves 6 MB unread until the end, which is
+    more than the buffers of the system hold.
+    """
+    total = 2000
+    peer = WebSocket(server.port, "/rooms/slow/socket", window=65536)
+    peer.receive()
+    message = frame(2, bytes(200_000))
+    before = resident_mb(server.process)
+    received = [0]
+    sender = threading.Thread(
+        target=send_ahead,
+        args=(peer, message, total, received),
+        daemon=True,
+    )
+    sender.start()
+    time.sleep(0.5)
+    for _ in range(total - 32):
+        received[0] += len(peer.receive()[1])
+        time.sleep(0.0005)
+    grown = resident_mb(server.process) - before
+    check("slow clients cost little memory", grown < 50, f"{grown} MB")
+    peer.socket.shutdown(socket.SHUT_RDWR)
+    sender.join(10)
+
+
 def read_event(stream):
     """Reads one server-sent event as a dictionary, without heartbeats."""
     event = {}
@@ -377,6 +434,8 @@ def main():
     with Server(program) as server:
         login = check_requests(server)
         peer = check_sockets(server, login)
+    with Server(program) as other:
+        check_slow_reader(other)
     goodbye = peer.receive()
     check("sockets hear the end", goodbye[:1] == (8,), goodbye)
     check("jobs are run", server.log.count("Job notify") == 26)

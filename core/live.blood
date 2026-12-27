@@ -472,6 +472,16 @@ priv fn Peer.finish_message(mut peer: Peer) needs { App } {
     }
 }
 
+/// Frees the output that has been sent once it is half of the buffer.
+///
+/// A slow client may never take everything, so waiting for that would keep
+/// every byte ever sent. Moving the rest only then keeps the cost low.
+priv fn Peer.drop_sent(mut peer: Peer) {
+    if peer.socket.sent < peer.socket.output.len() / 2 { return }
+    peer.socket.output.consume(peer.socket.sent)
+    peer.socket.sent = 0
+}
+
 /// Sends as much waiting output as the client takes.
 priv fn Peer.flush(mut peer: Peer) needs { std.sys.Net } {
     let size = peer.socket.output.len()
@@ -490,7 +500,9 @@ priv fn Peer.flush(mut peer: Peer) needs { std.sys.Net } {
     }
     peer.blocked = peer.socket.sent < size
     if size - peer.socket.sent > MAX_OUTPUT { peer.ended = true }
-    if !peer.blocked {
+    if peer.blocked {
+        peer.drop_sent()
+    } else {
         peer.socket.output.clear()
         peer.socket.sent = 0
         // The client closes first; it has LINGER_NS to do so.

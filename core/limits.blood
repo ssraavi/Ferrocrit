@@ -87,8 +87,15 @@ priv fn client_key(req: http.Request, header: str) -> str {
 
 /// Builds the 429 with the seconds to wait, rounded up.
 priv fn too_many(wait_ns: u64) -> http.Response {
-    let seconds = std.num.max(wait_ns / 1_000_000_000, 1)
+    let rounded = wait_ns.saturating_add(999_999_999) / 1_000_000_000
+    let seconds = std.num.max(rounded, 1)
     ApiError.new(429, "Too many requests; try again later.")
         .to_response()
         .with_header("Retry-After", "$seconds")
+}
+
+test "the wait is rounded up" {
+    assert too_many(1).header("Retry-After") == .Some("1")
+    assert too_many(1_000_000_000).header("Retry-After") == .Some("1")
+    assert too_many(1_000_000_001).header("Retry-After") == .Some("2")
 }
