@@ -215,12 +215,10 @@ priv fn log_in(mut connection: Connection, config: Config)
         rounds.to_u32(),
         transcript,
     )?
-    let .Some(id) = started.get("conversationId") else {
-        fail sql.Error.Connection
-    }
+    let id = conversation_of(started)?
     let ended = run(mut connection, config.auth_database, [
         ("saslContinue", .Int(1)),
-        ("conversationId", id.to_owned()),
+        ("conversationId", .Int32(id)),
         ("payload", .Bytes(std.bytes.of_str("$last,p=$proof"))),
     ])?
     if part_of(payload_of(ended)?, "v=")? != expected {
@@ -230,7 +228,7 @@ priv fn log_in(mut connection: Connection, config: Config)
     // Older servers want one more, empty message.
     let _ = run(mut connection, config.auth_database, [
         ("saslContinue", .Int(1)),
-        ("conversationId", id.to_owned()),
+        ("conversationId", .Int32(id)),
         ("payload", .Bytes([])),
     ])?
 }
@@ -255,6 +253,14 @@ priv fn prove(password: str, salt: [u8], rounds: u32, transcript: str)
         std.enc.base64_str(proof.view_of(), .Standard),
         std.enc.base64_str(expected, .Standard),
     )
+}
+
+/// Returns the number of a login, which the server wants back in 32 bits.
+priv fn conversation_of(reply: Bson) -> i32 fails { sql.Error } {
+    let value = reply.get("conversationId") ?? fail sql.Error.Connection
+    let id = value.as_i64() ?? fail sql.Error.Connection
+    if id < 0 || id > std.i32.MAX.to_i64() { fail sql.Error.Connection }
+    id.to_i32()
 }
 
 /// Returns the text that a login step answered.

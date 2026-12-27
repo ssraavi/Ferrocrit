@@ -7,6 +7,9 @@ pub enum Bson {
     Null,
     Bool(bool),
     Int(i64),
+    /// A number for the few command fields that must have 32 bits. Replies
+    /// are always read as `Int`.
+    Int32(i32),
     Real(f64),
     Text(str),
     Bytes(Vec<u8>),
@@ -34,6 +37,7 @@ pub fn Bson.get(value: Bson, name: str) -> Option<view Bson>
 pub fn Bson.as_i64(value: Bson) -> Option<i64> {
     match value {
         .Int(number) => .Some(number),
+        .Int32(number) => .Some(number.to_i64()),
         // Beyond this, a double does not hold every whole number.
         .Real(number) if number > -9.0e15 && number < 9.0e15 => {
             .Some(number.to_i64())
@@ -78,6 +82,7 @@ priv fn push_member(mut out: std.bytes.Bytes, name: str, value: Bson)
         .Bool(_) => 0x08,
         .Null => 0x0A,
         .Int(_) => 0x12,
+        .Int32(_) => 0x10,
         .Other(_) => fail sql.Error.Usage,
     }
     out.push_byte(kind)
@@ -103,6 +108,7 @@ priv fn push_member(mut out: std.bytes.Bytes, name: str, value: Bson)
         }
         .Bool(flag) => out.push_byte(if flag { 1 } else { 0 }),
         .Int(number) => out.push_u64_le(number.to_u64()),
+        .Int32(number) => out.push_u32_le(number.to_u32()),
         .Null | .Other(_) => {}
     }
 }
@@ -196,6 +202,12 @@ test "documents survive a round trip" {
     ]
     let data = encode(members)?
     assert decode(data)? == Bson.Document(members)
+}
+
+test "numbers of 32 bits are read as whole numbers" {
+    let data = encode([("a", Bson.Int32(-7))])?
+    assert data.len() == 12
+    assert decode(data)? == Bson.Document([("a", .Int(-7))])
 }
 
 test "damaged documents are refused" {

@@ -12,8 +12,8 @@ provide { ferro.mongo.Open(config) } {
 }
 ```
 
-> The connection is **not encrypted**, and the driver has been tested with
-> FerretDB, not yet with a real MongoDB server.
+> The connection is **not encrypted**. Use it on one machine or a private
+> network only.
 
 | Function | Effect |
 |---|---|

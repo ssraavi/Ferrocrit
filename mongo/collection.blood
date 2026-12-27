@@ -54,7 +54,7 @@ pub fn all<M: ferro.orm.Model>(set: ferro.orm.QuerySet<M>) -> Vec<M>
         command.push(("sort", translated(try sort_of(plan, key))?))
     }
     if plan.offset > 0 {
-        command.push(("skip", .Int(plan.offset.to_i64())))
+        command.push(("skip", .Int(capped(plan.offset))))
     }
     if plan.limit is .Some(limit) {
         command.push(("limit", .Int(capped(limit))))
@@ -153,7 +153,7 @@ pub fn count<M: ferro.orm.Model>(set: ferro.orm.QuerySet<M>) -> u64
         ("query", translated(try filter_document(plan.filters, key))?),
     ]
     if plan.offset > 0 {
-        command.push(("skip", .Int(plan.offset.to_i64())))
+        command.push(("skip", .Int(capped(plan.offset))))
     }
     if plan.limit is .Some(limit) {
         command.push(("limit", .Int(capped(limit))))
@@ -341,4 +341,9 @@ pub fn create_indexes<M: ferro.orm.Model>() needs { Server }
         ("createIndexes", .Text(table)),
         ("indexes", .Array(indexes)),
     ])?
+}
+
+test "counts stay within signed numbers" {
+    assert capped(5) == 5
+    assert capped(std.u64.MAX) == std.i64.MAX
 }
