@@ -1,5 +1,5 @@
 /// Tests of document assembly.
-namespace hematite.openapi
+namespace ferrocrit.openapi
 
 /// Returns an operation with nothing but a route and an id.
 priv fn operation(method: str, path: str, id: str) -> Operation {

@@ -1,24 +1,24 @@
-# hematite.orm
+# ferrocrit.orm
 
 Django-style models and lazy querysets.
 
 ```blood
-@derive(hematite.orm.Model)
-@hematite.orm.Model(table: "users", ordering: "-created,id")
+@derive(ferrocrit.orm.Model)
+@ferrocrit.orm.Model(table: "users", ordering: "-created,id")
 struct User {
-    @hematite.orm.Model(primary_key: true, auto: true)
+    @ferrocrit.orm.Model(primary_key: true, auto: true)
     id: i64 = 0,
-    @hematite.orm.Model(unique: true)
+    @ferrocrit.orm.Model(unique: true)
     email: str,
     created: i64,
     age: Option<i64>,
 }
 
-fn adults() -> Vec<User> needs { hematite.orm.Backend }
-    fails { hematite.orm.Error } {
-    hematite.orm.objects<User>()
-        .filter(hematite.orm.col("age").ge(18i64))
-        .exclude(hematite.orm.col("email").ends_with("@example.com"))
+fn adults() -> Vec<User> needs { ferrocrit.orm.Backend }
+    fails { ferrocrit.orm.Error } {
+    ferrocrit.orm.objects<User>()
+        .filter(ferrocrit.orm.col("age").ge(18i64))
+        .exclude(ferrocrit.orm.col("email").ends_with("@example.com"))
         .limit(20)
         .all()?
 }
@@ -56,9 +56,9 @@ Querysets run on whichever `Backend` layer you provide:
 
 | Layer | Use |
 |---|---|
-| [`hematite.sqlite.Open`](../sqlite/README.md) | A SQLite file |
-| `hematite.sqlite.Memory` | SQLite in memory, for tests |
-| `hematite.orm.OverSql` | Any `sql.Db` layer, such as `sql.pg` |
+| [`ferrocrit.sqlite.Open`](../sqlite/README.md) | A SQLite file |
+| `ferrocrit.sqlite.Memory` | SQLite in memory, for tests |
+| `ferrocrit.orm.OverSql` | Any `sql.Db` layer, such as `sql.pg` |
 
 `OverSql` also takes part in a `sql.tx`, through `sql.InTx`. The compiler
 writes PostgreSQL SQL, tested as text and not yet against a server.

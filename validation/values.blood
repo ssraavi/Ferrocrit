@@ -1,7 +1,7 @@
 /// The [[Validate]] trait and its implementations for standard types.
-namespace hematite.validation
+namespace ferrocrit.validation
 
-/// Header and field settings of `@derive(hematite.validation.Validate)`.
+/// Header and field settings of `@derive(ferrocrit.validation.Validate)`.
 ///
 /// `alias` and the constraints apply to fields; `strict`, `extra_forbid`
 /// and the `str_` transforms apply to the model.
@@ -27,20 +27,20 @@ pub struct ValidateAttrs {
 /// Siderite prepares a raw value and then hands it to Serde. Here one typed
 /// pass does both, so a value that is accepted is already decoded.
 @deriver(
-    hematite.validation.derive_validate,
-    attrs: hematite.validation.ValidateAttrs,
+    ferrocrit.validation.derive_validate,
+    attrs: ferrocrit.validation.ValidateAttrs,
     uses: [
         std.Option,
-        hematite.validation.FieldSpec,
-        hematite.validation.ModelConfig,
-        hematite.validation.describe_field,
-        hematite.validation.enter_model,
-        hematite.validation.leave_model,
-        hematite.validation.model_schema,
-        hematite.validation.read_field,
-        hematite.validation.read_present,
-        hematite.validation.replace_default,
-        hematite.validation.take,
+        ferrocrit.validation.FieldSpec,
+        ferrocrit.validation.ModelConfig,
+        ferrocrit.validation.describe_field,
+        ferrocrit.validation.enter_model,
+        ferrocrit.validation.leave_model,
+        ferrocrit.validation.model_schema,
+        ferrocrit.validation.read_field,
+        ferrocrit.validation.read_present,
+        ferrocrit.validation.replace_default,
+        ferrocrit.validation.take,
     ],
 )
 pub trait Validate {

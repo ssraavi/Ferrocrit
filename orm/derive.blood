@@ -1,5 +1,5 @@
-/// Compile-time implementation of `@derive(hematite.orm.Model)`.
-namespace hematite.orm
+/// Compile-time implementation of `@derive(ferrocrit.orm.Model)`.
+namespace ferrocrit.orm
 
 /// Returns a refusal located at `field`.
 priv fn refused(field: str, reason: str) -> std.meta.Refused {
@@ -54,10 +54,10 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan
     if table.is_empty() { fail refused("", "write @Model(table: ..)") }
     let ordering = std.meta.attr_str(header, "ordering", "")?
     check_ordering(ordering, fields)?
-    let define = std.meta.declared_use(s, "hematite.orm.column_def")?
-    let assign_fn = std.meta.declared_use(s, "hematite.orm.assign")?
-    let parse = std.meta.declared_use(s, "hematite.orm.parse_ordering")?
-    let next = std.meta.declared_use(s, "hematite.orm.Cells.next")?
+    let define = std.meta.declared_use(s, "ferrocrit.orm.column_def")?
+    let assign_fn = std.meta.declared_use(s, "ferrocrit.orm.assign")?
+    let parse = std.meta.declared_use(s, "ferrocrit.orm.parse_ordering")?
+    let next = std.meta.declared_use(s, "ferrocrit.orm.Cells.next")?
     let b = std.meta.builder(s)
     let row = std.meta.param(mut b, 0)
     let columns: Vec<std.meta.Expr> = []

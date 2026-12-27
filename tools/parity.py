@@ -1,4 +1,4 @@
-"""Compare the HTTP behaviour of a Hematite app with its Siderite original.
+"""Compare the HTTP behaviour of a Ferrocrit app with its Siderite original.
 
 Every case is sent to both servers. A case passes when status, media type
 and body agree; JSON bodies are compared by value, not by key order.
@@ -134,7 +134,7 @@ def send(base: str, case: Case) -> Reply:
     methods = tuple(sorted(m.strip() for m in allow.split(",") if m))
     is_json = media.endswith("json") and text
     # The greeting names its framework; everything else must match.
-    text = text.replace("Hello, siderite!", "Hello, hematite!")
+    text = text.replace("Hello, siderite!", "Hello, ferrocrit!")
     return Reply(
         response.status, media, json.loads(text) if is_json else text, methods
     )
@@ -155,12 +155,12 @@ def without_messages(reply: Reply) -> tuple:
     return reply.status, reply.media_type, located
 
 
-def run(siderite: str, hematite: str, suite: str) -> int:
+def run(siderite: str, ferrocrit: str, suite: str) -> int:
     """Compare every case of a suite and print a report.
 
     Args:
         siderite: Base URL of the original.
-        hematite: Base URL of the port.
+        ferrocrit: Base URL of the port.
         suite: Key of SUITES.
 
     Returns:
@@ -169,7 +169,7 @@ def run(siderite: str, hematite: str, suite: str) -> int:
     exact, loose = SUITES[suite]
     different = 0
     for case in [*exact, *loose]:
-        want, got = send(siderite, case), send(hematite, case)
+        want, got = send(siderite, case), send(ferrocrit, case)
         same = want == got
         if case in loose:
             same = without_messages(want) == without_messages(got)
@@ -177,7 +177,7 @@ def run(siderite: str, hematite: str, suite: str) -> int:
         label = f"{case.method} {case.path} {(case.body or '')[:40]}"
         print(f"{'same' if same else 'DIFF'}  {label}")
         if not same:
-            print(f"  siderite: {want}\n  hematite: {got}")
+            print(f"  siderite: {want}\n  ferrocrit: {got}")
     total = len(exact) + len(loose)
     print(f"{suite}: {total - different}/{total} cases agree")
     return different
@@ -192,9 +192,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=sorted(SUITES))
     parser.add_argument("--siderite", required=True, help="original URL")
-    parser.add_argument("--hematite", required=True, help="port URL")
+    parser.add_argument("--ferrocrit", required=True, help="port URL")
     args = parser.parse_args()
-    return 1 if run(args.siderite, args.hematite, args.suite) else 0
+    return 1 if run(args.siderite, args.ferrocrit, args.suite) else 0
 
 
 if __name__ == "__main__":

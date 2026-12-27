@@ -2,7 +2,7 @@
 ///
 /// The text matches the compiler of `siderite-backends` for the operations
 /// both support, except for some text lookups on SQLite.
-namespace hematite.orm
+namespace ferrocrit.orm
 
 /// SQL text and the parameters its placeholders bind, in order.
 @derive(Eq, Show)

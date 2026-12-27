@@ -1,5 +1,5 @@
 /// SQL text tests ported from `siderite-backends`' compiler tests.
-namespace hematite.orm
+namespace ferrocrit.orm
 
 /// Selects from the table the original tests use.
 priv fn posts() -> Plan { Plan.from_table("posts") }

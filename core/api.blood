@@ -3,28 +3,28 @@
 /// Siderite derives a route's documentation from its handler's signature.
 /// Blood has no attribute macros on plain functions, so each route states
 /// its inputs and output next to its path.
-namespace hematite.core
+namespace ferrocrit.core
 
 /// A route under construction; finish it by calling [[Api.add]].
 pub struct Route {
     priv verb: http.Method,
     priv blocks: bool,
-    priv operation: hematite.openapi.Operation,
-    priv registry: hematite.validation.SchemaRegistry,
+    priv operation: ferrocrit.openapi.Operation,
+    priv registry: ferrocrit.validation.SchemaRegistry,
 }
 
 /// The routes and document of an application.
 pub struct Api {
-    priv document: hematite.openapi.Document,
+    priv document: ferrocrit.openapi.Document,
     priv verbs: Vec<http.Method>,
     /// Whether each route runs on a blocking thread.
     priv blocks: Vec<bool>,
 }
 
 /// Creates an API without routes.
-priv fn new_api(move info: hematite.openapi.Info) -> Api {
+priv fn new_api(move info: ferrocrit.openapi.Info) -> Api {
     Api {
-        document: hematite.openapi.Document.new(move info),
+        document: ferrocrit.openapi.Document.new(move info),
         verbs: [],
         blocks: [],
     }
@@ -48,12 +48,12 @@ pub fn Api.route(
 ) -> Route {
     let registry = std.mem.replace(
         mut api.document.registry,
-        hematite.validation.SchemaRegistry.new(),
+        ferrocrit.validation.SchemaRegistry.new(),
     )
     Route {
         verb,
         blocks: false,
-        operation: hematite.openapi.Operation {
+        operation: ferrocrit.openapi.Operation {
             method: std.text.lower(http.method_name(verb)),
             path: template.clone(),
             id: name.clone(),
@@ -95,24 +95,24 @@ pub fn Route.tag(move route: Route, name: str) -> Route {
 }
 
 /// Documents a path parameter read with [[path]].
-pub fn Route.path<T: hematite.validation.Validate>(
+pub fn Route.path<T: ferrocrit.validation.Validate>(
     move route: Route,
     name: str,
 ) -> Route {
-    let schema = hematite.validation.Validate.schema<T>(mut route.registry)
+    let schema = ferrocrit.validation.Validate.schema<T>(mut route.registry)
     route.operation.parameters.push(
-        hematite.openapi.parameter_json(name, "path", true, schema),
+        ferrocrit.openapi.parameter_json(name, "path", true, schema),
     )
     route
 }
 
 /// Documents the query model read with [[query]], one parameter per field.
-pub fn Route.query<T: hematite.validation.Validate>(move route: Route)
+pub fn Route.query<T: ferrocrit.validation.Validate>(move route: Route)
     -> Route {
-    let shape = hematite.validation.ObjectShape.new()
-    hematite.validation.Validate.describe<T>(mut shape, mut route.registry)
+    let shape = ferrocrit.validation.ObjectShape.new()
+    ferrocrit.validation.Validate.describe<T>(mut shape, mut route.registry)
     for property in shape.properties {
-        route.operation.parameters.push(hematite.openapi.parameter_json(
+        route.operation.parameters.push(ferrocrit.openapi.parameter_json(
             property.name,
             "query",
             property.required,
@@ -123,10 +123,10 @@ pub fn Route.query<T: hematite.validation.Validate>(move route: Route)
 }
 
 /// Documents the JSON body read with [[json_body]].
-pub fn Route.body<T: hematite.validation.Validate>(move route: Route)
+pub fn Route.body<T: ferrocrit.validation.Validate>(move route: Route)
     -> Route {
-    let schema = hematite.validation.Validate.schema<T>(mut route.registry)
-    route.operation.request = .Some(hematite.openapi.Content {
+    let schema = ferrocrit.validation.Validate.schema<T>(mut route.registry)
+    route.operation.request = .Some(ferrocrit.openapi.Content {
         media_type: JSON,
         schema,
     })
@@ -136,7 +136,7 @@ pub fn Route.body<T: hematite.validation.Validate>(move route: Route)
 /// Documents a plain-text answer.
 pub fn Route.returns_text(move route: Route, status: u16) -> Route {
     route.operation.status = status
-    route.operation.response = .Some(hematite.openapi.Content {
+    route.operation.response = .Some(ferrocrit.openapi.Content {
         media_type: TEXT,
         schema: "{\"type\":\"string\"}",
     })
@@ -144,13 +144,13 @@ pub fn Route.returns_text(move route: Route, status: u16) -> Route {
 }
 
 /// Documents a JSON answer of type `T`.
-pub fn Route.returns_json<T: hematite.validation.Validate>(
+pub fn Route.returns_json<T: ferrocrit.validation.Validate>(
     move route: Route,
     status: u16,
 ) -> Route {
-    let schema = hematite.validation.Validate.schema<T>(mut route.registry)
+    let schema = ferrocrit.validation.Validate.schema<T>(mut route.registry)
     route.operation.status = status
-    route.operation.response = .Some(hematite.openapi.Content {
+    route.operation.response = .Some(ferrocrit.openapi.Content {
         media_type: JSON,
         schema,
     })

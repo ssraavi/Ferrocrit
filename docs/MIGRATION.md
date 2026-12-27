@@ -1,17 +1,17 @@
-# From Siderite to Hematite
+# From Siderite to Ferrocrit
 
 What was ported, how each Rust construct maps to Blood, and what is missing.
 Ported from Siderite commit `2a355e3` to Blood 0.0.23.
 
 ## Status by crate
 
-| Siderite crate | Hematite package | Status |
+| Siderite crate | Ferrocrit package | Status |
 |---|---|---|
-| `siderite-validation` | `hematite.validation` | Partly ported |
-| `siderite-openapi` | `hematite.openapi` | Partly ported |
-| `siderite-core` | `hematite.core` | Partly ported |
-| `siderite-orm` | `hematite.orm` | Partly ported |
-| `siderite-backends` | `hematite.sqlite`, `hematite.orm.OverSql` | SQLite runs; PostgreSQL SQL is compiled and tested as text only |
+| `siderite-validation` | `ferrocrit.validation` | Partly ported |
+| `siderite-openapi` | `ferrocrit.openapi` | Partly ported |
+| `siderite-core` | `ferrocrit.core` | Partly ported |
+| `siderite-orm` | `ferrocrit.orm` | Partly ported |
+| `siderite-backends` | `ferrocrit.sqlite`, `ferrocrit.orm.OverSql` | SQLite runs; PostgreSQL SQL is compiled and tested as text only |
 | `siderite-macros` | Compile-time derives | `Validate` + `Schema` and `Model` |
 | `siderite-bench`, `benchmarks/` | `bench/` | Four Criterion suites and the plain and SQLite HTTP suites |
 | `siderite` (facade) | None | Applications depend on the packages directly |
@@ -21,7 +21,7 @@ Ported from Siderite commit `2a355e3` to Blood 0.0.23.
 | `siderite-sessions` | None | Not ported |
 | `siderite-config` | None | Not ported |
 | `siderite-sql-macros` | None | Not ported |
-| `siderite-testkit` | None | `http.call` and `hematite.sqlite.Memory` cover the basics |
+| `siderite-testkit` | None | `http.call` and `ferrocrit.sqlite.Memory` cover the basics |
 
 ## Not ported within the ported packages
 
@@ -38,23 +38,23 @@ Ported from Siderite commit `2a355e3` to Blood 0.0.23.
   bulk writes, row locks, transactions through the ORM, MySQL and MongoDB.
 
 Some of these exist in Blood's own packages (`pkg/http`, `pkg/sql`) and need
-only a Hematite surface.
+only a Ferrocrit surface.
 
 ## How constructs map
 
 | Rust | Blood |
 |---|---|
-| `#[derive(Validate, Schema)]` | `@derive(hematite.validation.Validate)` |
-| `#[field(min_length = 1)]` | `@hematite.validation.Validate(min_length: 1)` |
-| `#[model_config(extra = "forbid")]` | `@hematite.validation.Validate(extra_forbid: true)` |
-| `#[derive(Model)]` | `@derive(hematite.orm.Model)` |
-| `#[model(table = "todos", ordering = ["-id"])]` | `@hematite.orm.Model(table: "todos", ordering: "-id")` |
+| `#[derive(Validate, Schema)]` | `@derive(ferrocrit.validation.Validate)` |
+| `#[field(min_length = 1)]` | `@ferrocrit.validation.Validate(min_length: 1)` |
+| `#[model_config(extra = "forbid")]` | `@ferrocrit.validation.Validate(extra_forbid: true)` |
+| `#[derive(Model)]` | `@derive(ferrocrit.orm.Model)` |
+| `#[model(table = "todos", ordering = ["-id"])]` | `@ferrocrit.orm.Model(table: "todos", ordering: "-id")` |
 | `#[get("/todos/{id}")] async fn` | A route in `App.routes`, an arm in `App.handle` |
 | `Path<T>`, `Query<T>`, `Json<T>` arguments | `core.path<T>`, `core.query<T>`, `core.json_body<T>` calls |
-| `Provided<Db>` | `needs { hematite.orm.Backend }` on the layer |
+| `Provided<Db>` | `needs { ferrocrit.orm.Backend }` on the layer |
 | `Result<T, ApiError>` | `-> T fails { ApiError }` |
-| `Todo::objects(&db)` | `hematite.orm.objects<Todo>()` |
-| `Todo::id.eq(id)` | `hematite.orm.col("id").eq(id)` |
+| `Todo::objects(&db)` | `ferrocrit.orm.objects<Todo>()` |
+| `Todo::id.eq(id)` | `ferrocrit.orm.col("id").eq(id)` |
 | `async`/`await` on tokio | Synchronous handlers on one event loop per core |
 | `tokio::task::spawn_blocking` | `.blocking()` on the route |
 
@@ -73,14 +73,14 @@ only a Hematite surface.
   constant; a misspelled column here fails when the query runs. Names in
   `ordering` are checked at compile time.
 - **One pass instead of two.** Siderite prepares a JSON value and then hands
-  it to Serde. Hematite decodes and validates together.
+  it to Serde. Ferrocrit decodes and validates together.
 - **`get` by primary key sends no `LIMIT 2`.** At most one row can match, so
   the limit would only add work.
 - **Bodies over 2 MiB** get `413` from both. Siderite answers with a problem
-  document and Hematite with plain text, because `pkg/http` refuses the
+  document and Ferrocrit with plain text, because `pkg/http` refuses the
   request before the application sees it.
 - **Invalid Unicode in JSON is replaced.** For a lone surrogate such as
-  `"\ud800"`, Siderite answers 422. Hematite accepts the text and stores
+  `"\ud800"`, Siderite answers 422. Ferrocrit accepts the text and stores
   U+FFFD instead.
 - **Text lookups on SQLite use other SQL.** `icontains`, `starts_with` and
   `ends_with` compare whole texts, also past a NUL character. `icontains`
@@ -100,9 +100,9 @@ status, media type, `Allow` header and body. JSON is compared by value.
 
 ```sh
 python3 tools/parity.py hello \
-  --siderite http://127.0.0.1:9101 --hematite http://127.0.0.1:9201
+  --siderite http://127.0.0.1:9101 --ferrocrit http://127.0.0.1:9201
 python3 tools/parity.py todo \
-  --siderite http://127.0.0.1:9102 --hematite http://127.0.0.1:9202
+  --siderite http://127.0.0.1:9102 --ferrocrit http://127.0.0.1:9202
 ```
 
 29 of 29 `hello` cases and 14 of 14 `todo` cases agree, OpenAPI
@@ -112,5 +112,5 @@ above.
 The SQL compiler tests are ported for SQLite and PostgreSQL. Their expected
 strings are unchanged, except for the SQLite text lookups named above.
 
-The [Tear models](../tests/models/README.md) test Hematite on its own, with
+The [Tear models](../tests/models/README.md) test Ferrocrit on its own, with
 generated requests.

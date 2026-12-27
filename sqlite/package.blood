@@ -1,11 +1,11 @@
-/// `hematite.sqlite`: runs querysets directly on Blood's SQLite engine.
+/// `ferrocrit.sqlite`: runs querysets directly on Blood's SQLite engine.
 /// Takes the place of the native SQLite backend of `siderite-backends`.
 Package {
-    name: "hematite.sqlite"
+    name: "ferrocrit.sqlite"
     version: "0.1.0"
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "hematite.orm", caps: [.Clock] }
+        Dep { name: "ferrocrit.orm", caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     caps: [.Clock, .Fs, .Stdio]

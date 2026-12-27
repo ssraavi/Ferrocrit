@@ -1,4 +1,4 @@
-"""Compare HTTP throughput of Siderite and Hematite with wrk.
+"""Compare HTTP throughput of Siderite and Ferrocrit with wrk.
 
 The server is pinned to one core and wrk to another, so they never compete.
 Trials are paired and alternate which server runs first. Only the measured
@@ -69,7 +69,7 @@ def command(
     """Build the command that starts a server.
 
     Args:
-        framework: siderite or hematite.
+        framework: siderite or ferrocrit.
         bins: Directory holding that framework's two binaries.
         load: The workload to serve.
         db: Path of the SQLite file.
@@ -219,7 +219,7 @@ def trial(
     """Start one server, warm it, measure it and stop it.
 
     Args:
-        framework: siderite or hematite.
+        framework: siderite or ferrocrit.
         bins: Directory with its binaries.
         load: The workload.
         seconds: Measured duration.
@@ -232,7 +232,7 @@ def trial(
     Raises:
         RuntimeError: A request failed, or committed rows are missing.
     """
-    folder = tempfile.mkdtemp(prefix="hematite-bench-")
+    folder = tempfile.mkdtemp(prefix="ferrocrit-bench-")
     db = os.path.join(folder, "todo.db")
     seed(db)
     args, extra = command(framework, bins, load, db)
@@ -293,7 +293,7 @@ def main() -> None:
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--siderite", type=Path, required=True)
-    parser.add_argument("--hematite", type=Path, required=True)
+    parser.add_argument("--ferrocrit", type=Path, required=True)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--seconds", type=int, default=8)
     parser.add_argument("--connections", type=int, default=32)
@@ -304,7 +304,7 @@ def main() -> None:
     args = parser.parse_args()
     bins = {
         "siderite": args.siderite.resolve(),
-        "hematite": args.hematite.resolve(),
+        "ferrocrit": args.ferrocrit.resolve(),
     }
     report = {}
     if args.output.exists():

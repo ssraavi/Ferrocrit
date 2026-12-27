@@ -1,45 +1,45 @@
 /// Tests of the direct SQLite backend.
-namespace hematite.sqlite
+namespace ferrocrit.sqlite
 
 /// A row with every nullable and unique case the tests need.
-@derive(hematite.orm.Model, Eq, Show)
-@hematite.orm.Model(table: "notes", ordering: "id")
+@derive(ferrocrit.orm.Model, Eq, Show)
+@ferrocrit.orm.Model(table: "notes", ordering: "id")
 struct Note {
-    @hematite.orm.Model(primary_key: true, auto: true)
+    @ferrocrit.orm.Model(primary_key: true, auto: true)
     id: i64 = 0,
-    @hematite.orm.Model(unique: true)
+    @ferrocrit.orm.Model(unique: true)
     title: str,
     score: Option<f64>,
     done: bool,
 }
 
 /// Creates the table.
-priv fn setup() needs { hematite.orm.Backend } fails { sql.Error } {
-    hematite.orm.Backend.script(hematite.orm.create_table<Note>(.Sqlite))?
+priv fn setup() needs { ferrocrit.orm.Backend } fails { sql.Error } {
+    ferrocrit.orm.Backend.script(ferrocrit.orm.create_table<Note>(.Sqlite))?
 }
 
 /// Stores one note and returns it.
-priv fn add(title: str) -> Note needs { hematite.orm.Backend }
-    fails { hematite.orm.Error } {
+priv fn add(title: str) -> Note needs { ferrocrit.orm.Backend }
+    fails { ferrocrit.orm.Error } {
     let draft = Note { title: title.clone(), score: .None, done: true }
-    hematite.orm.objects<Note>().create(draft)?
+    ferrocrit.orm.objects<Note>().create(draft)?
 }
 
 /// Creates, reads, changes and removes rows on the provided backend.
-priv fn check_crud() needs { hematite.orm.Backend }
-    fails { hematite.orm.Error, sql.Error } {
+priv fn check_crud() needs { ferrocrit.orm.Backend }
+    fails { ferrocrit.orm.Error, sql.Error } {
     setup()?
     let stored = add("é1")?
     assert stored == Note {
         id: 1, title: "é1", score: .None, done: true,
     }
     let _ = add("b")?
-    let notes = hematite.orm.objects<Note>()
+    let notes = ferrocrit.orm.objects<Note>()
     assert notes.count()? == 2
     assert notes.all()?.len() == 2
-    let first = notes.clone().filter(hematite.orm.col("id").eq(1i64))
-    assert first.update([hematite.orm.assign("score", 2.5f64)])? == 1
-    let changed = notes.clone().get(hematite.orm.col("title").eq("é1"))?
+    let first = notes.clone().filter(ferrocrit.orm.col("id").eq(1i64))
+    assert first.update([ferrocrit.orm.assign("score", 2.5f64)])? == 1
+    let changed = notes.clone().get(ferrocrit.orm.col("title").eq("é1"))?
     assert changed.score is .Some(score) && score == 2.5
     assert first.delete()? == 1
     assert notes.count()? == 1
@@ -53,18 +53,18 @@ test "both backends behave the same" {
     provide {
         std.sys.Clock.Live,
         sql.sqlite.Memory,
-        hematite.orm.OverSql,
+        ferrocrit.orm.OverSql,
     } { check_crud()? }
 }
 
 test "a file database reads its own writes and persists them" {
     provide { std.sys.Host } {
-        let folder = std.r#test.TempDir.with_prefix("hematite")?
+        let folder = std.r#test.TempDir.with_prefix("ferrocrit")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let path = folder.join("notes.db")?
         provide { Open(path, .{}) } { check_crud()? }
         provide { Open(path, synchronous: .Full) } {
-            assert hematite.orm.objects<Note>().count()? == 1
+            assert ferrocrit.orm.objects<Note>().count()? == 1
         }
     }
 }
@@ -76,19 +76,19 @@ test "a violated constraint leaves the connection usable" {
         let duplicate = try add("same")
         assert duplicate is .Err(.Database(.UniqueViolation))
         let _ = add("other")?
-        assert hematite.orm.objects<Note>().count()? == 2
+        assert ferrocrit.orm.objects<Note>().count()? == 2
     }
 }
 
 test "invalid sql and wrong parameter counts fail" {
     provide { std.sys.Clock.Live, Memory } {
         setup()?
-        let bad = try hematite.orm.Backend.fetch(.Read, "SELEC 1", [])
+        let bad = try ferrocrit.orm.Backend.fetch(.Read, "SELEC 1", [])
         assert bad is .Err(.Syntax { .. })
         let text = "SELECT id FROM notes WHERE id = ?"
-        let missing = try hematite.orm.Backend.fetch(.Read, text, [])
+        let missing = try ferrocrit.orm.Backend.fetch(.Read, text, [])
         assert missing is .Err(.Usage)
-        assert hematite.orm.objects<Note>().count()? == 0
+        assert ferrocrit.orm.objects<Note>().count()? == 0
     }
 }
 
@@ -98,7 +98,7 @@ test "more statements than the cache holds" {
         let _ = add("a")?
         for round in 0..2 {
             for i in 1..MAX_STATEMENTS + 10 {
-                let found = hematite.orm.objects<Note>().limit(i).all()?
+                let found = ferrocrit.orm.objects<Note>().limit(i).all()?
                 assert found.len() == 1
             }
         }
@@ -109,17 +109,17 @@ test "cached statements follow a schema change" {
     provide { std.sys.Clock.Live, Memory } {
         setup()?
         let _ = add("a")?
-        assert hematite.orm.objects<Note>().count()? == 1
-        hematite.orm.Backend.script("DROP TABLE notes")?
+        assert ferrocrit.orm.objects<Note>().count()? == 1
+        ferrocrit.orm.Backend.script("DROP TABLE notes")?
         setup()?
-        assert hematite.orm.objects<Note>().count()? == 0
+        assert ferrocrit.orm.objects<Note>().count()? == 0
         assert add("b")?.id == 1
     }
 }
 
 test "workers share one database" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let folder = std.r#test.TempDir.with_prefix("hematite")?
+        let folder = std.r#test.TempDir.with_prefix("ferrocrit")?
         defer std.r#test.TempDir.close_quiet(move folder)
         provide { Open(folder.join("shared.db")?, .{}) } {
             setup()?
@@ -130,13 +130,13 @@ test "workers share one database" {
                 assert here is .Ok(_)
                 assert there is .Ok(_)
             }
-            assert hematite.orm.objects<Note>().count()? == 400
+            assert ferrocrit.orm.objects<Note>().count()? == 400
         }
     }
 }
 
 /// Stores titles 0 to 99 and counts the ones that were new.
-priv fn add_unique() -> u64 needs { hematite.orm.Backend } {
+priv fn add_unique() -> u64 needs { ferrocrit.orm.Backend } {
     let stored = 0
     for i in 0..100 {
         if (try add("title-$i")) is .Ok(_) { stored += 1 }
@@ -146,7 +146,7 @@ priv fn add_unique() -> u64 needs { hematite.orm.Backend } {
 
 test "a failed write does not undo the ones that shared its commit" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let folder = std.r#test.TempDir.with_prefix("hematite")?
+        let folder = std.r#test.TempDir.with_prefix("ferrocrit")?
         defer std.r#test.TempDir.close_quiet(move folder)
         provide { Open(folder.join("g.db")?, synchronous: .Full) } {
             setup()?
@@ -158,18 +158,18 @@ test "a failed write does not undo the ones that shared its commit" {
                 add_unique() + a.join_ok() + b.join_ok() + c.join_ok()
             }
             assert stored == 100
-            assert hematite.orm.objects<Note>().count()? == 100
+            assert ferrocrit.orm.objects<Note>().count()? == 100
         }
     }
 }
 
 /// Stores 200 notes, reading each one back.
-priv fn add_many(prefix: str) needs { hematite.orm.Backend }
-    fails { hematite.orm.Error } {
+priv fn add_many(prefix: str) needs { ferrocrit.orm.Backend }
+    fails { ferrocrit.orm.Error } {
     for i in 0..200 {
         let stored = add("$prefix-$i")?
-        let by_id = hematite.orm.col("id").eq(stored.id)
-        let read = hematite.orm.objects<Note>().get(by_id)?
+        let by_id = ferrocrit.orm.col("id").eq(stored.id)
+        let read = ferrocrit.orm.objects<Note>().get(by_id)?
         assert read.title == stored.title
     }
 }

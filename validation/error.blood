@@ -1,5 +1,5 @@
 /// Structured validation errors with Pydantic-style location paths.
-namespace hematite.validation
+namespace ferrocrit.validation
 
 /// One segment of a field location path.
 ///

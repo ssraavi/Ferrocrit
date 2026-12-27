@@ -1,8 +1,8 @@
-/// Compile-time implementation of `@derive(hematite.validation.Validate)`.
+/// Compile-time implementation of `@derive(ferrocrit.validation.Validate)`.
 ///
 /// This replaces the `#[derive(Validate, Schema)]` procedural macros of
 /// `siderite-macros`: one derive writes both the reader and the schema.
-namespace hematite.validation
+namespace ferrocrit.validation
 
 /// The functions and types that generated code refers to.
 priv struct Uses {
@@ -37,7 +37,7 @@ priv fn resolve_uses(s: std.meta.Schema) -> Uses fails { std.meta.Refused } {
 /// Resolves one name of this namespace.
 priv fn declared(s: std.meta.Schema, name: str) -> std.meta.Def
     fails { std.meta.Refused } {
-    std.meta.declared_use(s, "hematite.validation.$name")?
+    std.meta.declared_use(s, "ferrocrit.validation.$name")?
 }
 
 /// Returns a refusal located at `field`.

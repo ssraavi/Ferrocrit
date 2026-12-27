@@ -1,18 +1,18 @@
-/// The `hematite.orm.Backend` layers of this package.
-namespace hematite.sqlite
+/// The `ferrocrit.orm.Backend` layers of this package.
+namespace ferrocrit.sqlite
 
 /// A database file in write-ahead-log mode, with foreign keys enforced.
 ///
 /// One `Open` can be shared by every worker of a server.
-pub layer Open(path: str, options: OpenOptions): hematite.orm.Backend
+pub layer Open(path: str, options: OpenOptions): ferrocrit.orm.Backend
     needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let store: Store = open_store(path, options)?
     defer close_store(move store)
 
     fn dialect() -> sql.Dialect { .Sqlite }
 
-    fn fetch(access: hematite.orm.Access, text: str, params: [sql.Val])
-        -> hematite.orm.Cells fails { sql.Error } {
+    fn fetch(access: ferrocrit.orm.Access, text: str, params: [sql.Val])
+        -> ferrocrit.orm.Cells fails { sql.Error } {
         match access {
             .Read => read(store, text, params)?,
             .Write => write(store, text, params)?.cells,
@@ -27,15 +27,15 @@ pub layer Open(path: str, options: OpenOptions): hematite.orm.Backend
 }
 
 /// A new database in memory, with foreign keys enforced.
-pub layer Memory: hematite.orm.Backend needs { std.sys.Clock }
+pub layer Memory: ferrocrit.orm.Backend needs { std.sys.Clock }
     fails { sql.Error } {
     let store: Store = open_memory_store()?
     defer close_memory_store(move store)
 
     fn dialect() -> sql.Dialect { .Sqlite }
 
-    fn fetch(access: hematite.orm.Access, text: str, params: [sql.Val])
-        -> hematite.orm.Cells fails { sql.Error } {
+    fn fetch(access: ferrocrit.orm.Access, text: str, params: [sql.Val])
+        -> ferrocrit.orm.Cells fails { sql.Error } {
         provide { std.sys.Fs.Empty } { write(store, text, params)?.cells }
     }
 

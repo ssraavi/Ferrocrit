@@ -1,7 +1,7 @@
-/// `hematite.orm`: models, expressions, lazy querysets and their backend.
+/// `ferrocrit.orm`: models, expressions, lazy querysets and their backend.
 /// Ported from `siderite-orm` and the SQL compiler of `siderite-backends`.
 Package {
-    name: "hematite.orm"
+    name: "ferrocrit.orm"
     version: "0.1.0"
     deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
     test_deps: [

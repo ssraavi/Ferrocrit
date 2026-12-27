@@ -1,8 +1,8 @@
 # Benchmarks
 
-Hematite against Siderite commit `2a355e3`, measured on 2026-12-26.
+Ferrocrit against Siderite commit `2a355e3`, measured on 2026-12-26.
 
-**In short:** Hematite is faster in every workload except `GET /todos` with
+**In short:** Ferrocrit is faster in every workload except `GET /todos` with
 20 rows, where the two are level.
 
 These are results from one small virtual machine. Expect the direction to hold
@@ -13,7 +13,7 @@ elsewhere, not the exact numbers.
 One core for the server, another for `wrk` with 32 keep-alive connections.
 Medians of five paired trials of 8 seconds. Every response was 2xx.
 
-| Request | Siderite req/s | Hematite req/s | Change | Server CPU per request |
+| Request | Siderite req/s | Ferrocrit req/s | Change | Server CPU per request |
 |---|---|---|---|---|
 | `GET /` (text) | 205,701 | 259,535 | +26 % * | 4.8 → 3.8 µs |
 | `GET /hello/world` (path) | 145,251 | 237,542 | +64 % | 6.9 → 4.2 µs |
@@ -26,7 +26,7 @@ Medians of five paired trials of 8 seconds. Every response was 2xx.
 \* `wrk` cannot send much more than this from one core, so the real gain may
 be larger.
 
-| Request | Siderite p99 | Hematite p99 | Siderite peak memory | Hematite peak memory |
+| Request | Siderite p99 | Ferrocrit p99 | Siderite peak memory | Ferrocrit peak memory |
 |---|---|---|---|---|
 | `GET /` | 0.21 ms | 0.23 ms | 7.1 MB | 4.1 MB |
 | `POST /echo` | 0.66 ms | 0.29 ms | 7.2 MB | 4.1 MB |
@@ -38,7 +38,7 @@ be larger.
 ### Why flushed inserts are fast
 
 `POST /todos` is a blocking route in both applications, so 32 clients have
-several inserts waiting at once. Hematite commits the waiting ones together
+several inserts waiting at once. Ferrocrit commits the waiting ones together
 with one flush. In a two-second run under `strace`, 601 calls to `fdatasync`
 covered 13,345 inserts. Every one is on disk before it is answered.
 
@@ -49,7 +49,7 @@ insert, as in Siderite.
 
 The same models, inputs and queries as Siderite's Criterion suites.
 
-| Benchmark | Siderite | Hematite | Ratio |
+| Benchmark | Siderite | Ferrocrit | Ratio |
 |---|---|---|---|
 | `routing/static` | 695 ns | 88 ns | 7.9× faster |
 | `routing/path_param` | 852 ns | 162 ns | 5.3× faster |
@@ -65,7 +65,7 @@ The same models, inputs and queries as Siderite's Criterion suites.
 
 ## Two ways to reach SQLite
 
-Hematite first used Blood's `sql.sqlite` adapter, and every database workload
+Ferrocrit first used Blood's `sql.sqlite` adapter, and every database workload
 was 15 to 52 % slower than in Siderite. The engine under it, `bsqlite`, was not
 the reason. These are single statements on a file in WAL mode, one core:
 
@@ -76,11 +76,11 @@ the reason. These are single statements on a file in WAL mode, one core:
 | Insert, `RETURNING` | 11 µs | 14 to 15 µs | 23.5 µs |
 
 For every query the adapter reads the column names again, converts each cell
-twice and builds an index of the columns. `hematite.sqlite` skips that. It
+twice and builds an index of the columns. `ferrocrit.sqlite` skips that. It
 keeps prepared statements, runs them where they are stored, and decodes rows
 by position.
 
-| HTTP workload | Through `sql.sqlite` | `hematite.sqlite` |
+| HTTP workload | Through `sql.sqlite` | `ferrocrit.sqlite` |
 |---|---|---|
 | `GET /todos` | 29,200 req/s | 37,118 req/s |
 | `GET /todos/1` | 39,360 req/s | 76,157 req/s |
@@ -92,7 +92,7 @@ The inserts also gained from blocking routes and shared commits.
 ## The `blood-sqlite` fork
 
 [`grierj/blood-sqlite`](https://github.com/grierj/blood-sqlite) is a fork of
-`bsqlite` and `sql.sqlite`. At commit `c3a7122`, Hematite's tests and models
+`bsqlite` and `sql.sqlite`. At commit `c3a7122`, Ferrocrit's tests and models
 pass on it after adding one error case. Medians of five trials of 4 seconds:
 
 | HTTP workload | Bundled `bsqlite` | Fork |
@@ -103,16 +103,16 @@ pass on it after adding one error case. Medians of five trials of 4 seconds:
 | `POST /todos` (`FULL`) | 31,589 req/s | 31,007 req/s |
 
 Its adapter is also faster: a lookup by key through `OverSql` takes 0.90 µs
-instead of 3.5 µs. Hematite stays on the engine that ships with Blood. Running
-statements in place is an idea taken from the fork.
+instead of 3.5 µs. Ferrocrit stays on the engine that ships with Blood.
+Running statements in place is an idea taken from the fork.
 
 ## What to keep in mind
 
 - **Siderite does more.** Its request path includes tokio, a middleware stack,
-  dependency injection and hooks that Hematite has not ported. Part of the gap
+  dependency injection and hooks that Ferrocrit has not ported. Part of the gap
   is missing features.
 - **The in-process requests differ slightly.** Siderite receives a request
-  that is already built; Hematite also parses the HTTP bytes. This favours
+  that is already built; Ferrocrit also parses the HTTP bytes. This favours
   Siderite.
 - **Different timers.** Criterion reports a mean estimate; `bench/micro`
   reports the median of 50 samples.
@@ -147,7 +147,7 @@ blood build bench.todo.main -o build/todo
 blood build bench.micro.main -o build/micro
 build/micro
 python3 bench/http_bench.py --siderite ../siderite/target/release \
-  --hematite build --output results.json
+  --ferrocrit build --output results.json
 ```
 
 The HTTP runner needs `wrk`, `taskset` and two cores. It checks that every

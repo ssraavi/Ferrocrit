@@ -1,12 +1,12 @@
-/// `hematite.core`: applications, extractors, errors and the HTTP server.
+/// `ferrocrit.core`: applications, extractors, errors and the HTTP server.
 /// Ported from the routing, extraction and error parts of `siderite-core`.
 Package {
-    name: "hematite.core"
+    name: "ferrocrit.core"
     version: "0.1.0"
     deps: [
-        Dep { name: "hematite.openapi", caps: [] }
-        Dep { name: "hematite.orm", caps: [.Clock] }
-        Dep { name: "hematite.validation", caps: [] }
+        Dep { name: "ferrocrit.openapi", caps: [] }
+        Dep { name: "ferrocrit.orm", caps: [.Clock] }
+        Dep { name: "ferrocrit.validation", caps: [] }
         Dep {
             name: "http"
             source: .Blood

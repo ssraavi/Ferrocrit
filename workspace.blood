@@ -1,4 +1,4 @@
-/// Hematite workspace: each member mirrors one Siderite crate or application.
+/// Ferrocrit workspace: each member mirrors one Siderite crate or application.
 Workspace {
     members: ["validation", "openapi", "orm", "sqlite", "core", "examples/*", "bench/*", "tests/notes"]
     grants: [

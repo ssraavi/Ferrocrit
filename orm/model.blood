@@ -1,7 +1,7 @@
 /// The [[Model]] trait: how a struct maps to a table.
-namespace hematite.orm
+namespace ferrocrit.orm
 
-/// Settings of `@derive(hematite.orm.Model)`.
+/// Settings of `@derive(ferrocrit.orm.Model)`.
 ///
 /// `table` and `ordering` go on the struct; the others go on fields.
 pub struct ModelAttrs {
@@ -113,13 +113,13 @@ impl<T: ColumnType> ColumnType for Option<T> {
 ///
 /// Rows are decoded by position, in field order.
 @deriver(
-    hematite.orm.derive_model,
-    attrs: hematite.orm.ModelAttrs,
+    ferrocrit.orm.derive_model,
+    attrs: ferrocrit.orm.ModelAttrs,
     uses: [
-        hematite.orm.assign,
-        hematite.orm.Cells.next,
-        hematite.orm.column_def,
-        hematite.orm.parse_ordering,
+        ferrocrit.orm.assign,
+        ferrocrit.orm.Cells.next,
+        ferrocrit.orm.column_def,
+        ferrocrit.orm.parse_ordering,
     ],
 )
 pub trait Model {

@@ -91,8 +91,8 @@ priv fn bench_validation() needs { std.sys.Stdio }
 
 /// Validates an order; returns its line count, or its error count.
 priv fn read_order(input: std.json.Value) -> u64 {
-    let ctx = hematite.validation.Context.for_json("")
-    match (try hematite.validation.parse_value<Order>(input, mut ctx)) {
+    let ctx = ferrocrit.validation.Context.for_json("")
+    match (try ferrocrit.validation.parse_value<Order>(input, mut ctx)) {
         .Ok(order) => order.lines.len(),
         .Err(_) => ctx.error_count(),
     }
@@ -143,8 +143,8 @@ priv fn answer(router: http.Router, text: str) -> u64 needs { http.App } {
 ///
 /// Args:
 ///     prefix: Starts the benchmark names.
-priv fn bench_reads(prefix: str) needs { hematite.orm.Backend, std.sys.Stdio }
-    fails { std.sys.IoError, sql.Error, hematite.orm.Error } {
+priv fn bench_reads(prefix: str) needs { ferrocrit.orm.Backend, std.sys.Stdio }
+    fails { std.sys.IoError, sql.Error, ferrocrit.orm.Error } {
     seed()?
     assert fetch_all() == 100
     assert fetch_one() == 49
@@ -166,23 +166,23 @@ priv fn bench_queries() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 /// Compiles a queryset and returns the length of its SQL.
 priv fn compile_length(
-    set: hematite.orm.QuerySet<Widget>,
+    set: ferrocrit.orm.QuerySet<Widget>,
     dialect: sql.Dialect,
 ) -> u64 {
-    let query = hematite.orm.compile_select(set.plan(), dialect) ?? return 0
+    let query = ferrocrit.orm.compile_select(set.plan(), dialect) ?? return 0
     query.text.len()
 }
 
 /// Fetches every widget and returns how many there are.
-priv fn fetch_all() -> u64 needs { hematite.orm.Backend } {
-    let rows = hematite.orm.objects<Widget>().all() ?? return 0
+priv fn fetch_all() -> u64 needs { ferrocrit.orm.Backend } {
+    let rows = ferrocrit.orm.objects<Widget>().all() ?? return 0
     rows.len()
 }
 
 /// Fetches one widget by key and returns its price.
-priv fn fetch_one() -> u64 needs { hematite.orm.Backend } {
-    let by_id = hematite.orm.col("id").eq(LOOKUP_ID.black_box())
-    let row = hematite.orm.objects<Widget>().get(by_id) ?? return 0
+priv fn fetch_one() -> u64 needs { ferrocrit.orm.Backend } {
+    let by_id = ferrocrit.orm.col("id").eq(LOOKUP_ID.black_box())
+    let row = ferrocrit.orm.objects<Widget>().get(by_id) ?? return 0
     row.price.to_u64()
 }
 
@@ -191,10 +191,10 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             bench_validation()?
-            provide { Routes, hematite.core.Adapter } { bench_requests()? }
+            provide { Routes, ferrocrit.core.Adapter } { bench_requests()? }
             bench_queries()?
-            provide { hematite.sqlite.Memory } { bench_reads("orm")? }
-            provide { sql.sqlite.Memory, hematite.orm.OverSql } {
+            provide { ferrocrit.sqlite.Memory } { bench_reads("orm")? }
+            provide { sql.sqlite.Memory, ferrocrit.orm.OverSql } {
                 bench_reads("orm_over_sql")?
             }
             0

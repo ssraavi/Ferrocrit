@@ -1,15 +1,15 @@
-# hematite.core
+# ferrocrit.core
 
 Routes, typed extraction, RFC 7807 errors, documentation routes and a
 multi-core server.
 
 ```blood
-layer Todos: hematite.core.App needs { hematite.orm.Backend } {
-    fn info() -> hematite.openapi.Info {
-        hematite.openapi.Info { title: "Todos", version: "1.0.0" }
+layer Todos: ferrocrit.core.App needs { ferrocrit.orm.Backend } {
+    fn info() -> ferrocrit.openapi.Info {
+        ferrocrit.openapi.Info { title: "Todos", version: "1.0.0" }
     }
 
-    fn routes(mut api: hematite.core.Api) {
+    fn routes(mut api: ferrocrit.core.Api) {
         let one = api.route(.Get, "/todos/{id}", "get_todo")
             .path<i64>("id")
             .returns_json<Todo>(200)
@@ -18,9 +18,9 @@ layer Todos: hematite.core.App needs { hematite.orm.Backend } {
     }
 
     fn handle(mut req: http.Request, route: u32) -> http.Response
-        fails { hematite.core.ApiError } {
+        fails { ferrocrit.core.ApiError } {
         match route {
-            _ => get_todo(hematite.core.path<i64>(req, 0)?)?
+            _ => get_todo(ferrocrit.core.path<i64>(req, 0)?)?
         }
     }
 }
@@ -52,8 +52,8 @@ Fail with `ApiError.not_found`, `bad_request`, `invalid`, `unprocessable`,
 ## Serving
 
 ```blood
-provide { std.sys.Host, std.tasks.PoolTasks, Todos, hematite.core.Adapter } {
-    hematite.core.serve(hematite.core.ServeConfig { port: 8000 })?
+provide { std.sys.Host, std.tasks.PoolTasks, Todos, ferrocrit.core.Adapter } {
+    ferrocrit.core.serve(ferrocrit.core.ServeConfig { port: 8000 })?
 }
 ```
 

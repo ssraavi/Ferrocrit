@@ -1,5 +1,5 @@
 /// API errors, rendered as RFC 7807 problem documents.
-namespace hematite.core
+namespace ferrocrit.core
 
 /// Media type of problem documents.
 pub const PROBLEM_JSON: str = "application/problem+json"
@@ -71,9 +71,9 @@ pub fn ApiError.internal() -> ApiError {
 /// Returns:
 ///     The error.
 pub fn ApiError.invalid(location: str, code: str, message: str) -> ApiError {
-    let error = hematite.validation.FieldError.new(code, message)
+    let error = ferrocrit.validation.FieldError.new(code, message)
     error.location.push(.Key(location.clone()))
-    ApiError.unprocessable(hematite.validation.errors_json([error]))
+    ApiError.unprocessable(ferrocrit.validation.errors_json([error]))
 }
 
 /// Maps an ORM failure to a response the client may see.
@@ -85,7 +85,7 @@ pub fn ApiError.invalid(location: str, code: str, message: str) -> ApiError {
 ///
 /// Returns:
 ///     404 for a missing row, 409 for a constraint, otherwise 500.
-pub fn ApiError.from_orm(error: hematite.orm.Error) -> ApiError {
+pub fn ApiError.from_orm(error: ferrocrit.orm.Error) -> ApiError {
     match error {
         .DoesNotExist => ApiError.not_found("Resource not found."),
         .Database(.UniqueViolation)

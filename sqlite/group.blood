@@ -4,11 +4,11 @@
 /// first writer leads: it runs the statements that queued up meanwhile in
 /// one transaction, so they share one flush. Then it hands over to the next
 /// waiting writer, so nobody leads for longer than one group.
-namespace hematite.sqlite
+namespace ferrocrit.sqlite
 
 /// The rows a statement returned and the number of rows it changed.
 priv struct Written {
-    priv cells: hematite.orm.Cells,
+    priv cells: ferrocrit.orm.Cells,
     priv changes: i64,
 }
 

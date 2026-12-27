@@ -1,5 +1,5 @@
 /// Expressions used in filters, assignments and orderings.
-namespace hematite.orm
+namespace ferrocrit.orm
 
 /// Comparison and arithmetic operators.
 @derive(Copy, Eq, Show)

@@ -1,5 +1,5 @@
 /// The application service and its HTTP adapter.
-namespace hematite.core
+namespace ferrocrit.core
 
 /// An application: its description, routes and handler.
 ///
@@ -7,7 +7,7 @@ namespace hematite.core
 /// that the layer `needs`, which replaces Siderite's dependency injection.
 pub service App {
     /// Title and version shown in the documentation.
-    fn info() -> hematite.openapi.Info
+    fn info() -> ferrocrit.openapi.Info
     /// Registers every route, in the order [[App.handle]] numbers them.
     fn routes(mut api: Api)
     /// Answers a request for route number `route`.
@@ -40,20 +40,20 @@ priv fn collect() -> Api needs { App } {
 /// Returns:
 ///     The JSON text; fails when two routes or operation ids collide.
 pub fn openapi_json() -> str needs { App }
-    fails { hematite.openapi.DocumentError } {
+    fails { ferrocrit.openapi.DocumentError } {
     collect().document.to_json()?
 }
 
 /// Builds the documentation answers once, at startup.
 priv fn build_docs() -> Docs needs { App }
-    fails { hematite.openapi.DocumentError } {
+    fails { ferrocrit.openapi.DocumentError } {
     let api = collect()
     let title = api.document.info.title.clone()
     Docs {
         routes: api.verbs.len().to_u32(),
         openapi: api.document.to_json()?,
-        swagger: hematite.openapi.swagger_ui_html(title, OPENAPI_PATH),
-        redoc: hematite.openapi.redoc_html(title, OPENAPI_PATH),
+        swagger: ferrocrit.openapi.swagger_ui_html(title, OPENAPI_PATH),
+        redoc: ferrocrit.openapi.redoc_html(title, OPENAPI_PATH),
     }
 }
 
@@ -62,7 +62,7 @@ priv fn build_docs() -> Docs needs { App }
 /// It adds the documentation routes, renders failures as problem documents
 /// and answers unmatched requests the way Siderite does.
 pub layer Adapter: http.App needs { App }
-    fails { hematite.openapi.DocumentError } {
+    fails { ferrocrit.openapi.DocumentError } {
     let docs: Docs = build_docs()?
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {

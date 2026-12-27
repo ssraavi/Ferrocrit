@@ -1,11 +1,11 @@
-/// Minimal Hematite application.
+/// Minimal Ferrocrit application.
 namespace examples.hello_world
 
 /// Query of the greeting route.
-@derive(hematite.validation.Validate, Copy)
+@derive(ferrocrit.validation.Validate, Copy)
 struct Greeting { shout: Option<bool> }
 
-@derive(hematite.validation.Validate, std.Json, Eq, Show)
+@derive(ferrocrit.validation.Validate, std.Json, Eq, Show)
 struct Message { message: str }
 
 /// Route numbers, in the order `Hello.routes` adds them.
@@ -13,12 +13,12 @@ priv const INDEX: u32 = 0
 priv const HELLO: u32 = 1
 
 /// The application.
-pub layer Hello: hematite.core.App {
-    fn info() -> hematite.openapi.Info {
-        hematite.openapi.Info { title: "Hello World", version: "1.0.0" }
+pub layer Hello: ferrocrit.core.App {
+    fn info() -> ferrocrit.openapi.Info {
+        ferrocrit.openapi.Info { title: "Hello World", version: "1.0.0" }
     }
 
-    fn routes(mut api: hematite.core.Api) {
+    fn routes(mut api: ferrocrit.core.Api) {
         let index = api.route(.Get, "/", "index")
             .summary("Plain-text greeting.")
             .returns_text(200)
@@ -39,9 +39,9 @@ pub layer Hello: hematite.core.App {
     }
 
     fn handle(mut req: http.Request, route: u32) -> http.Response
-        fails { hematite.core.ApiError } {
+        fails { ferrocrit.core.ApiError } {
         match route {
-            INDEX => hematite.core.text(200, "Hello, hematite!")
+            INDEX => ferrocrit.core.text(200, "Hello, ferrocrit!")
             HELLO => hello(req)?
             _ => echo(req)?
         }
@@ -50,18 +50,18 @@ pub layer Hello: hematite.core.App {
 
 /// Greets somebody by name, loudly when `shout` is set.
 priv fn hello(req: http.Request) -> http.Response
-    fails { hematite.core.ApiError } {
-    let name = hematite.core.path<str>(req, 0)?
-    let greeting = hematite.core.query<Greeting>(req)?
+    fails { ferrocrit.core.ApiError } {
+    let name = ferrocrit.core.path<str>(req, 0)?
+    let greeting = ferrocrit.core.query<Greeting>(req)?
     let text = "Hello, $name!"
     let loud = greeting.shout ?? false
-    hematite.core.text(200, if loud { std.text.upper(text) } else { text })
+    ferrocrit.core.text(200, if loud { std.text.upper(text) } else { text })
 }
 
 /// Sends the posted message back.
 priv fn echo(req: http.Request) -> http.Response
-    fails { hematite.core.ApiError } {
-    hematite.core.json(200, hematite.core.json_body<Message>(req)?)
+    fails { ferrocrit.core.ApiError } {
+    ferrocrit.core.json(200, ferrocrit.core.json_body<Message>(req)?)
 }
 
 /// Serves on `127.0.0.1`, on the port given as the first argument.
@@ -74,13 +74,13 @@ pub fn main() -> u8 {
             } else {
                 8000
             }
-            provide { Hello, hematite.core.Adapter } {
+            provide { Hello, ferrocrit.core.Adapter } {
                 std.sys.Stdio.eprintln("Serving on http://127.0.0.1:$port")
-                hematite.core.serve(hematite.core.ServeConfig { port })?
+                ferrocrit.core.serve(ferrocrit.core.ServeConfig { port })?
             }
             0
         } catch {
-            hematite.core.ServeError.Io(_) => {
+            ferrocrit.core.ServeError.Io(_) => {
                 std.sys.Stdio.eprintln("Cannot serve; is the port in use?")
                 1
             }

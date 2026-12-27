@@ -1,5 +1,5 @@
 /// State carried through one validation run.
-namespace hematite.validation
+namespace ferrocrit.validation
 
 /// Input transforms and strictness of one model.
 ///

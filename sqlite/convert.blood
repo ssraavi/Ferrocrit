@@ -1,5 +1,5 @@
 /// Conversions between `sql` and `bsqlite` values and errors.
-namespace hematite.sqlite
+namespace ferrocrit.sqlite
 
 /// Converts a parameter for binding.
 priv fn to_engine(value: sql.Val) -> bsqlite.OwnedVal fails { sql.Error } {

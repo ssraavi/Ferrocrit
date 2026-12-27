@@ -1,7 +1,7 @@
-/// `hematite.validation`: typed input decoding, coercion and JSON Schema.
+/// `ferrocrit.validation`: typed input decoding, coercion and JSON Schema.
 /// Ported from the `siderite-validation` crate.
 Package {
-    name: "hematite.validation"
+    name: "ferrocrit.validation"
     version: "0.1.0"
     caps: []
 }

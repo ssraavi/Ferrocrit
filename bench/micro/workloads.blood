@@ -5,21 +5,21 @@
 namespace bench.micro
 
 /// Line item nested inside [[Order]].
-@derive(hematite.validation.Validate)
+@derive(ferrocrit.validation.Validate)
 struct Line {
-    @hematite.validation.Validate(min_length: 1, max_length: 64)
+    @ferrocrit.validation.Validate(min_length: 1, max_length: 64)
     sku: str,
-    @hematite.validation.Validate(ge: 1, le: 1000)
+    @ferrocrit.validation.Validate(ge: 1, le: 1000)
     quantity: i64,
     note: Option<str>,
 }
 
 /// An order with string, numeric, optional and nested list fields.
-@derive(hematite.validation.Validate)
+@derive(ferrocrit.validation.Validate)
 struct Order {
-    @hematite.validation.Validate(min_length: 1, max_length: 100)
+    @ferrocrit.validation.Validate(min_length: 1, max_length: 100)
     customerName: str,
-    @hematite.validation.Validate(ge: 0, le: 1000000)
+    @ferrocrit.validation.Validate(ge: 0, le: 1000000)
     totalCents: i64,
     coupon: Option<str>,
     tags: Vec<str>,
@@ -49,11 +49,11 @@ fn order_json(valid: bool) -> str {
 }
 
 /// Request and response model of the extraction benchmark.
-@derive(hematite.validation.Validate, std.Json)
+@derive(ferrocrit.validation.Validate, std.Json)
 struct Item {
-    @hematite.validation.Validate(min_length: 1, max_length: 100)
+    @ferrocrit.validation.Validate(min_length: 1, max_length: 100)
     name: str,
-    @hematite.validation.Validate(ge: 0, le: 1000)
+    @ferrocrit.validation.Validate(ge: 0, le: 1000)
     quantity: i64,
     tags: Vec<str>,
     active: bool,
@@ -63,12 +63,12 @@ struct Item {
 const BODY: str = r#"{"name":"widget","quantity":25,"tags":["a","b","c","d"],"active":true}"#
 
 /// The routes of the routing and extraction benchmarks.
-layer Routes: hematite.core.App {
-    fn info() -> hematite.openapi.Info {
-        hematite.openapi.Info { title: "Benchmark" }
+layer Routes: ferrocrit.core.App {
+    fn info() -> ferrocrit.openapi.Info {
+        ferrocrit.openapi.Info { title: "Benchmark" }
     }
 
-    fn routes(mut api: hematite.core.Api) {
+    fn routes(mut api: ferrocrit.core.Api) {
         let ping = api.route(.Get, "/ping", "ping").returns_text(200)
         api.add(move ping)
         let user = api.route(.Get, "/users/{id}", "user")
@@ -82,16 +82,16 @@ layer Routes: hematite.core.App {
     }
 
     fn handle(mut req: http.Request, route: u32) -> http.Response
-        fails { hematite.core.ApiError } {
+        fails { ferrocrit.core.ApiError } {
         match route {
-            0 => hematite.core.text(200, "pong")
+            0 => ferrocrit.core.text(200, "pong")
             1 => {
-                let id = hematite.core.path<u32>(req, 0)?
-                hematite.core.text(200, "$id")
+                let id = ferrocrit.core.path<u32>(req, 0)?
+                ferrocrit.core.text(200, "$id")
             }
             _ => {
-                let item = hematite.core.json_body<Item>(req)?
-                hematite.core.json(200, item)
+                let item = ferrocrit.core.json_body<Item>(req)?
+                ferrocrit.core.json(200, item)
             }
         }
     }
@@ -117,10 +117,10 @@ fn request_text(head: str, body: str) -> str {
 }
 
 /// Row type of the ORM benchmarks.
-@derive(hematite.orm.Model)
-@hematite.orm.Model(table: "widgets", ordering: "id")
+@derive(ferrocrit.orm.Model)
+@ferrocrit.orm.Model(table: "widgets", ordering: "id")
 struct Widget {
-    @hematite.orm.Model(primary_key: true, auto: true)
+    @ferrocrit.orm.Model(primary_key: true, auto: true)
     id: i64 = 0,
     name: str,
     price: i64,
@@ -134,12 +134,12 @@ const ROWS: i64 = 100
 const LOOKUP_ID: i64 = 50
 
 /// Creates and fills the benchmark table.
-fn seed() needs { hematite.orm.Backend } fails { hematite.orm.Error, sql.Error } {
-    hematite.orm.Backend.script(
-        hematite.orm.create_table<Widget>(.Sqlite),
+fn seed() needs { ferrocrit.orm.Backend } fails { ferrocrit.orm.Error, sql.Error } {
+    ferrocrit.orm.Backend.script(
+        ferrocrit.orm.create_table<Widget>(.Sqlite),
     )?
     for i in 0..ROWS {
-        let _ = hematite.orm.objects<Widget>().create(Widget {
+        let _ = ferrocrit.orm.objects<Widget>().create(Widget {
             name: "widget-$i",
             price: i,
             active: true,
@@ -148,10 +148,10 @@ fn seed() needs { hematite.orm.Backend } fails { hematite.orm.Error, sql.Error }
 }
 
 /// Builds the queryset of the construction and compilation benchmarks.
-fn build_query() -> hematite.orm.QuerySet<Widget> {
-    hematite.orm.objects<Widget>()
-        .filter(hematite.orm.col("active").eq(true))
-        .filter(hematite.orm.col("price").gt(10i64))
-        .order_by([hematite.orm.col("price").desc()])
+fn build_query() -> ferrocrit.orm.QuerySet<Widget> {
+    ferrocrit.orm.objects<Widget>()
+        .filter(ferrocrit.orm.col("active").eq(true))
+        .filter(ferrocrit.orm.col("price").gt(10i64))
+        .order_by([ferrocrit.orm.col("price").desc()])
         .limit(50)
 }

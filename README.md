@@ -1,4 +1,4 @@
-# Hematite
+# Ferrocrit
 
 A web framework for [Blood](https://github.com/anomalyco/blood) with typed
 routes, Pydantic-style validation, OpenAPI 3.1 and a Django-style ORM. It is a
@@ -10,18 +10,18 @@ Rust.
 > [What is and isn't ported](docs/MIGRATION.md)
 
 ```blood
-@derive(hematite.validation.Validate, std.Json)
+@derive(ferrocrit.validation.Validate, std.Json)
 struct Message {
-    @hematite.validation.Validate(min_length: 1, max_length: 280)
+    @ferrocrit.validation.Validate(min_length: 1, max_length: 280)
     message: str,
 }
 
-pub layer Hello: hematite.core.App {
-    fn info() -> hematite.openapi.Info {
-        hematite.openapi.Info { title: "Hello", version: "1.0.0" }
+pub layer Hello: ferrocrit.core.App {
+    fn info() -> ferrocrit.openapi.Info {
+        ferrocrit.openapi.Info { title: "Hello", version: "1.0.0" }
     }
 
-    fn routes(mut api: hematite.core.Api) {
+    fn routes(mut api: ferrocrit.core.Api) {
         let echo = api.route(.Post, "/echo", "echo")
             .body<Message>()
             .returns_json<Message>(200)
@@ -29,9 +29,9 @@ pub layer Hello: hematite.core.App {
     }
 
     fn handle(mut req: http.Request, route: u32) -> http.Response
-        fails { hematite.core.ApiError } {
-        let message = hematite.core.json_body<Message>(req)?
-        hematite.core.json(200, message)
+        fails { ferrocrit.core.ApiError } {
+        let message = ferrocrit.core.json_body<Message>(req)?
+        ferrocrit.core.json(200, message)
     }
 }
 ```
@@ -53,18 +53,18 @@ curl 'http://127.0.0.1:8000/hello/world?shout=yes'
 
 | Package | Contents |
 |---|---|
-| [`hematite.core`](core/README.md) | Routes, extractors, errors, server |
-| [`hematite.validation`](validation/README.md) | Decoding, rules, JSON Schema |
-| [`hematite.openapi`](openapi/README.md) | OpenAPI document and pages |
-| [`hematite.orm`](orm/README.md) | Models, querysets, SQL compiler |
-| [`hematite.sqlite`](sqlite/README.md) | SQLite backend on Blood's `bsqlite` |
+| [`ferrocrit.core`](core/README.md) | Routes, extractors, errors, server |
+| [`ferrocrit.validation`](validation/README.md) | Decoding, rules, JSON Schema |
+| [`ferrocrit.openapi`](openapi/README.md) | OpenAPI document and pages |
+| [`ferrocrit.orm`](orm/README.md) | Models, querysets, SQL compiler |
+| [`ferrocrit.sqlite`](sqlite/README.md) | SQLite backend on Blood's `bsqlite` |
 
 `examples/hello_world` is the smallest application, and `bench/todo` is a CRUD
 API on SQLite.
 
 ## Compared with Siderite
 
-| | Siderite | Hematite |
+| | Siderite | Ferrocrit |
 |---|---|---|
 | `POST /echo` (JSON) | 95,301 req/s | 228,075 req/s |
 | `GET /todos/1` (SQLite, by key) | 49,173 req/s | 76,157 req/s |

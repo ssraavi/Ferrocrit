@@ -2,7 +2,7 @@
 ///
 /// `http.WorkerPool` does the same for services marked `shareable`. That
 /// would rule out `sql.Db`, so this pool runs `http.App` in forked tasks.
-namespace hematite.core
+namespace ferrocrit.core
 
 /// Most requests waiting for or running on one worker's blocking threads.
 /// Further ones are answered with 503.
@@ -10,7 +10,7 @@ priv const MAX_BLOCKED: u64 = 1024
 
 /// Marks a response after which the connection has to close. It is replaced
 /// before the response is sent.
-priv const CLOSE_MARK: str = "Hematite-Close"
+priv const CLOSE_MARK: str = "Ferrocrit-Close"
 
 /// A request handed to a blocking thread.
 priv linear struct Work {

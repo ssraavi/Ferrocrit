@@ -1,13 +1,13 @@
 /// Tests ported from `siderite-validation`'s reference model.
-namespace hematite.validation
+namespace ferrocrit.validation
 
 /// The model used by Siderite's own `Signup` tests.
-@derive(hematite.validation.Validate, Eq, Show)
-@hematite.validation.Validate(extra_forbid: true, str_strip_whitespace: true)
+@derive(ferrocrit.validation.Validate, Eq, Show)
+@ferrocrit.validation.Validate(extra_forbid: true, str_strip_whitespace: true)
 struct Signup {
-    @hematite.validation.Validate(alias: "login", min_length: 2)
+    @ferrocrit.validation.Validate(alias: "login", min_length: 2)
     userName: str,
-    @hematite.validation.Validate(ge: 18)
+    @ferrocrit.validation.Validate(ge: 18)
     age: Option<u8>,
     tags: Vec<str>,
 }
@@ -46,19 +46,19 @@ test "every error is reported with input locations" {
 }
 
 /// A nested model with defaults and text transforms.
-@derive(hematite.validation.Validate, Eq, Show)
-@hematite.validation.Validate(str_to_lower: true)
+@derive(ferrocrit.validation.Validate, Eq, Show)
+@ferrocrit.validation.Validate(str_to_lower: true)
 struct Account {
-    @hematite.validation.Validate(email: true)
+    @ferrocrit.validation.Validate(email: true)
     email: str,
-    @hematite.validation.Validate(gt: 0, lt: 10, multiple_of: 3)
+    @ferrocrit.validation.Validate(gt: 0, lt: 10, multiple_of: 3)
     level: i64 = 3,
     owner: Option<Signup>,
 }
 
 /// A model that refuses coercion.
-@derive(hematite.validation.Validate, Copy, Eq, Show)
-@hematite.validation.Validate(strict: true)
+@derive(ferrocrit.validation.Validate, Copy, Eq, Show)
+@ferrocrit.validation.Validate(strict: true)
 struct Strict { count: i64, on: bool }
 
 /// Reads one value of type `T` and returns its first error message.

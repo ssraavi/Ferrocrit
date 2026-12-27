@@ -3,29 +3,29 @@ namespace bench.todo
 
 /// A stored todo returned by the benchmark API.
 @derive(
-    hematite.orm.Model,
-    hematite.validation.Validate,
+    ferrocrit.orm.Model,
+    ferrocrit.validation.Validate,
     std.Json,
     Eq,
     Show,
 )
-@hematite.orm.Model(table: "todos", ordering: "-id")
+@ferrocrit.orm.Model(table: "todos", ordering: "-id")
 struct Todo {
     /// Database-generated identifier.
-    @hematite.orm.Model(primary_key: true, auto: true)
+    @ferrocrit.orm.Model(primary_key: true, auto: true)
     id: i64 = 0,
     /// The task title.
-    @hematite.validation.Validate(min_length: 1, max_length: 280)
+    @ferrocrit.validation.Validate(min_length: 1, max_length: 280)
     title: str,
     /// Whether the task is complete.
     done: bool,
 }
 
 /// Request body for creating a todo.
-@derive(hematite.validation.Validate)
+@derive(ferrocrit.validation.Validate)
 struct NewTodo {
     /// The task title.
-    @hematite.validation.Validate(min_length: 1, max_length: 280)
+    @ferrocrit.validation.Validate(min_length: 1, max_length: 280)
     title: str,
 }
 
@@ -35,12 +35,12 @@ priv const LIST: u32 = 1
 priv const GET: u32 = 2
 
 /// The application.
-pub layer Todos: hematite.core.App needs { hematite.orm.Backend } {
-    fn info() -> hematite.openapi.Info {
-        hematite.openapi.Info { title: "Todo Benchmark", version: "1.0.0" }
+pub layer Todos: ferrocrit.core.App needs { ferrocrit.orm.Backend } {
+    fn info() -> ferrocrit.openapi.Info {
+        ferrocrit.openapi.Info { title: "Todo Benchmark", version: "1.0.0" }
     }
 
-    fn routes(mut api: hematite.core.Api) {
+    fn routes(mut api: ferrocrit.core.Api) {
         let health = api.route(.Get, "/health", "health").returns_text(200)
         api.add(move health)
         let list = api.route(.Get, "/todos", "list_todos")
@@ -61,43 +61,43 @@ pub layer Todos: hematite.core.App needs { hematite.orm.Backend } {
     }
 
     fn handle(mut req: http.Request, route: u32) -> http.Response
-        fails { hematite.core.ApiError } {
+        fails { ferrocrit.core.ApiError } {
         match route {
-            HEALTH => hematite.core.text(200, "ok")
+            HEALTH => ferrocrit.core.text(200, "ok")
             LIST => list_todos()?
-            GET => get_todo(hematite.core.path<i64>(req, 0)?)?
-            _ => create_todo(hematite.core.json_body<NewTodo>(req)?)?
+            GET => get_todo(ferrocrit.core.path<i64>(req, 0)?)?
+            _ => create_todo(ferrocrit.core.json_body<NewTodo>(req)?)?
         }
     }
 }
 
 /// Lists the 20 newest todos.
-priv fn list_todos() -> http.Response needs { hematite.orm.Backend }
-    fails { hematite.core.ApiError } {
-    let items = hematite.orm.objects<Todo>().limit(20).all() catch {
-        problem => fail hematite.core.ApiError.from_orm(problem),
+priv fn list_todos() -> http.Response needs { ferrocrit.orm.Backend }
+    fails { ferrocrit.core.ApiError } {
+    let items = ferrocrit.orm.objects<Todo>().limit(20).all() catch {
+        problem => fail ferrocrit.core.ApiError.from_orm(problem),
     }
-    hematite.core.json(200, items)
+    ferrocrit.core.json(200, items)
 }
 
 /// Fetches one todo by its key.
-priv fn get_todo(id: i64) -> http.Response needs { hematite.orm.Backend }
-    fails { hematite.core.ApiError } {
-    let by_id = hematite.orm.col("id").eq(id)
-    let item = hematite.orm.objects<Todo>().get(by_id) catch {
-        problem => fail hematite.core.ApiError.from_orm(problem),
+priv fn get_todo(id: i64) -> http.Response needs { ferrocrit.orm.Backend }
+    fails { ferrocrit.core.ApiError } {
+    let by_id = ferrocrit.orm.col("id").eq(id)
+    let item = ferrocrit.orm.objects<Todo>().get(by_id) catch {
+        problem => fail ferrocrit.core.ApiError.from_orm(problem),
     }
-    hematite.core.json(200, item)
+    ferrocrit.core.json(200, item)
 }
 
 /// Stores a todo.
 priv fn create_todo(body: NewTodo) -> http.Response
-    needs { hematite.orm.Backend } fails { hematite.core.ApiError } {
+    needs { ferrocrit.orm.Backend } fails { ferrocrit.core.ApiError } {
     let draft = Todo { title: body.title.clone(), done: false }
-    let stored = hematite.orm.objects<Todo>().create(draft) catch {
-        problem => fail hematite.core.ApiError.from_orm(problem),
+    let stored = ferrocrit.orm.objects<Todo>().create(draft) catch {
+        problem => fail ferrocrit.core.ApiError.from_orm(problem),
     }
-    hematite.core.json(201, stored)
+    ferrocrit.core.json(201, stored)
 }
 
 /// Serves `PATH` on `127.0.0.1:PORT`.
@@ -115,15 +115,15 @@ pub fn main() -> u8 {
             let port = std.num.parse_u16(args[0])?
             let full = std.sys.Env.var("SQLITE_SYNC") is .Some(mode)
                 && mode == "FULL"
-            let options = hematite.sqlite.OpenOptions {
+            let options = ferrocrit.sqlite.OpenOptions {
                 synchronous: if full { .Full } else { .Normal },
             }
-            provide { hematite.sqlite.Open(args[1], options) } {
-                let table = hematite.orm.create_table<Todo>(.Sqlite)
-                hematite.orm.Backend.script(table)?
-                provide { Todos, hematite.core.Adapter } {
+            provide { ferrocrit.sqlite.Open(args[1], options) } {
+                let table = ferrocrit.orm.create_table<Todo>(.Sqlite)
+                ferrocrit.orm.Backend.script(table)?
+                provide { Todos, ferrocrit.core.Adapter } {
                     std.sys.Stdio.eprintln("Serving on 127.0.0.1:$port")
-                    hematite.core.serve(hematite.core.ServeConfig { port })?
+                    ferrocrit.core.serve(ferrocrit.core.ServeConfig { port })?
                 }
             }
             0

@@ -48,7 +48,7 @@ export class Server {
 
   /** Starts a server and waits until it answers. */
   static async start(): Promise<Server> {
-    const folder = mkdtempSync(join(tmpdir(), "hematite-"));
+    const folder = mkdtempSync(join(tmpdir(), "ferrocrit-"));
     const port = await freePort();
     const child = Bun.spawn(
       [BINARY, String(port), join(folder, "notes.db")],

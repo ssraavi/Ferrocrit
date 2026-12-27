@@ -1,7 +1,7 @@
-/// Building blocks that `@derive(hematite.validation.Validate)` calls.
+/// Building blocks that `@derive(ferrocrit.validation.Validate)` calls.
 ///
 /// They are public so that hand-written models can use them too.
-namespace hematite.validation
+namespace ferrocrit.validation
 
 /// Checks that `input` is an object and installs the model's settings.
 ///

@@ -1,11 +1,11 @@
 /// Queryset tests against in-memory SQLite.
-namespace hematite.orm
+namespace ferrocrit.orm
 
 /// The model of Siderite's ORM benchmarks.
-@derive(hematite.orm.Model, Eq, Show)
-@hematite.orm.Model(table: "widgets", ordering: "id")
+@derive(ferrocrit.orm.Model, Eq, Show)
+@ferrocrit.orm.Model(table: "widgets", ordering: "id")
 struct Widget {
-    @hematite.orm.Model(primary_key: true, auto: true)
+    @ferrocrit.orm.Model(primary_key: true, auto: true)
     id: i64 = 0,
     name: str,
     price: i64,

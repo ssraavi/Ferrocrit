@@ -1,5 +1,5 @@
 /// JSON Schema generation shared by validation and OpenAPI.
-namespace hematite.validation
+namespace ferrocrit.validation
 
 /// Prefix of references into an OpenAPI document's components.
 priv const REF_PREFIX: str = "#/components/schemas/"
