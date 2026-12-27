@@ -56,11 +56,16 @@ only a Hematite surface.
 | `Todo::objects(&db)` | `hematite.orm.objects<Todo>()` |
 | `Todo::id.eq(id)` | `hematite.orm.col("id").eq(id)` |
 | `async`/`await` on tokio | Synchronous handlers on one event loop per core |
+| `tokio::task::spawn_blocking` | `.blocking()` on the route |
 
 ## Differences to know about
 
-- **Handlers block their worker.** A slow query delays the other connections
-  of the same worker. Siderite moves SQLite writes to a blocking pool.
+- **Handlers run on the event loop by default.** A slow one delays the other
+  connections of its worker. Mark its route [`blocking()`](../core/README.md)
+  to run it on a thread. Siderite moves SQLite writes to a blocking pool by
+  itself.
+- **Waiting SQLite writes share a commit.** Each is still answered only after
+  its commit, and a failed one does not affect the others.
 - **Routes state their documentation.** Blood attributes cannot read a plain
   function's signature, so inputs and outputs are written next to the path.
   Nothing checks that a handler reads what its route documents.
@@ -69,11 +74,17 @@ only a Hematite surface.
   `ordering` are checked at compile time.
 - **One pass instead of two.** Siderite prepares a JSON value and then hands
   it to Serde. Hematite decodes and validates together.
-- **`get` by primary key sends no `LIMIT 2`.** At most one row can match, and
-  Blood's SQLite engine is about 3 µs faster without it.
+- **`get` by primary key sends no `LIMIT 2`.** At most one row can match, so
+  the limit would only add work.
 - **Bodies over 2 MiB** get `413` from both. Siderite answers with a problem
   document and Hematite with plain text, because `pkg/http` refuses the
   request before the application sees it.
+- **Invalid Unicode in JSON is replaced.** For a lone surrogate such as
+  `"\ud800"`, Siderite answers 422. Hematite accepts the text and stores
+  U+FFFD instead.
+- **Text lookups on SQLite use other SQL.** `icontains`, `starts_with` and
+  `ends_with` compare whole texts, also past a NUL character. `icontains`
+  ignores case for A to Z only, as in Siderite.
 - **Malformed JSON and path parameters** return the same status, location and
   code, but the message wording comes from a different parser.
 - **HTTP/1.0 connections close after each response,** even when the client
@@ -94,9 +105,12 @@ python3 tools/parity.py todo \
   --siderite http://127.0.0.1:9102 --hematite http://127.0.0.1:9202
 ```
 
-At the time of the port, 29 of 29 `hello` cases and 14 of 14 `todo` cases
-agree, OpenAPI documents included. Four of those compare codes and not
-wording, as described above.
+29 of 29 `hello` cases and 14 of 14 `todo` cases agree, OpenAPI
+documents included. Four of those compare codes and not wording, as described
+above.
 
-The SQL compiler tests are ported with their expected strings unchanged, for
-SQLite and PostgreSQL.
+The SQL compiler tests are ported for SQLite and PostgreSQL. Their expected
+strings are unchanged, except for the SQLite text lookups named above.
+
+The [Tear models](../tests/models/README.md) test Hematite on its own, with
+generated requests.

@@ -32,8 +32,9 @@ flowchart TD
    (`pkg/http`).
 2. `Adapter` passes the route number to `App.handle`, or answers the
    documentation routes, `404` and `405` itself.
-3. The handler calls extractors. Each reads one part of the request and fails
-   with an `ApiError` that lists every problem found.
+3. The handler runs on the event loop, or on a thread when its route is marked
+   `blocking()`. It calls extractors. Each reads one part of the request and
+   fails with an `ApiError` that lists every problem found.
 4. A handler that fails is answered with an RFC 7807 problem document.
 
 `Adapter` renders the OpenAPI document once, at startup. Duplicate routes or
