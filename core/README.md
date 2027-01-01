@@ -130,7 +130,7 @@ new tus.Upload(file, { endpoint: "/uploads", chunkSize: 2 * 1024 * 1024 })
 
 `max_size` is 1 GiB by default. Run `delete_old_uploads(uploads, max_age)` as a
 job to remove what clients abandoned. Never use the client's `filename` as a
-path.
+path. Whoever knows the address of an upload can continue or cancel it.
 
 ## Errors
 
