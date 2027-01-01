@@ -23,8 +23,8 @@ runs:
       uses: actions/cache/restore@v6
       with:
         path: ~/.cache/blood
-        key: blood-${{ inputs.cache }}-${{ inputs.toolchain }}-${{ inputs.sources }}
-        restore-keys: blood-${{ inputs.cache }}-${{ inputs.toolchain }}-
+        key: store-${{ inputs.cache }}-${{ inputs.toolchain }}-${{ inputs.sources }}
+        restore-keys: store-${{ inputs.cache }}-${{ inputs.toolchain }}-
     - shell: bash
       run: blood pkg fetch
     - shell: bash
@@ -32,6 +32,8 @@ runs:
         COMMANDS: ${{ inputs.run }}
       run: |
         mkdir -p build
+        # The compiler's own folder belongs to one checkout only.
+        export BLOOD_DB="$HOME/.cache/blood/store"
         bash -euxo pipefail -c "$COMMANDS"
     # Pull requests start from the cache of `main`, which alone replaces it.
     - if: >-

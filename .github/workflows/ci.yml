@@ -47,7 +47,7 @@ jobs:
           # Pull requests start from the compiler cache of `main`, so the
           # first run there with a new compiler always fills it.
           if [ "$GITHUB_REF" = refs/heads/main ]; then
-            query="key=blood-tests-$toolchain-&ref=$GITHUB_REF"
+            query="key=store-tests-$toolchain-&ref=$GITHUB_REF"
             caches=$(gh api "$api/caches?$query" --jq .total_count)
             if [ "$caches" -eq 0 ]; then needed=true; fi
           fi
