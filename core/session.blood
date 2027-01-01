@@ -1,7 +1,8 @@
 /// Sessions kept in a signed cookie.
 ///
 /// The client can read a session but not change it. Store an id, not a
-/// secret.
+/// secret. The server cannot end such a session; see [[start_session]] for
+/// sessions that it can.
 namespace ferro.core
 
 /// How sessions are signed and stored.
@@ -87,7 +88,12 @@ priv fn read_payload(config: SessionConfig, payload: str, now: i64)
     if expiry <= now { return .None }
     let bytes = std.enc.base64_decode_vec(parts[2], .UrlNoPad)
         ?? return .None
-    let value = std.json.Value.parse_bytes(bytes.view_of()) ?? return .None
+    parse_session(std.bytes.to_str(bytes.view_of()) ?? return .None)
+}
+
+/// Reads the values of a session from JSON.
+priv fn parse_session(text: str) -> Option<Session> {
+    let value = std.json.Value.parse_bytes(text) ?? return .None
     let ctx = ferro.validation.Context.for_json("")
     let read = try ferro.validation.parse_value<std.BTreeMap<str, str>>(
         value,

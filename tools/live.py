@@ -157,6 +157,22 @@ def check(name, holds, detail=""):
         FAILURES.append(name)
 
 
+def check_logout(server):
+    """Checks that a logout also ends copies of the cookie."""
+    form_type = {"Content-Type": "application/x-www-form-urlencoded"}
+    _, headers, _ = server.call("POST", "/login", "name=eve", form_type)
+    login = {
+        "Content-Type": "application/json",
+        "Cookie": (headers["Set-Cookie"] or "").split(";")[0],
+    }
+    status, headers, _ = server.call("POST", "/logout", headers=login)
+    gone = "Max-Age=0" in (headers["Set-Cookie"] or "")
+    check("a logout deletes the cookie", status == 200 and gone)
+    text = json.dumps({"text": "hi"})
+    status, _, _ = server.call("POST", "/rooms/a", text, login)
+    check("a copied cookie ends with the logout", status == 401)
+
+
 def check_requests(server):
     """Checks forms, sessions, files, middleware and pages."""
     status, headers, body = server.call(
@@ -191,6 +207,7 @@ def check_requests(server):
     page = json.loads(gzip.decompress(body) if packed else body)
     check("responses are compressed", packed, headers.items())
     check("lists have pages", len(page["items"]) == 5 and page["total"] == 25)
+    check_logout(server)
     status, _, _ = server.call("GET", "/rooms/a?page=0")
     check("pages are validated", status == 422)
     upload = (
