@@ -90,8 +90,9 @@ pub fn add_upload_routes(mut api: Api, config: UploadConfig) {
 /// Answers a request to one of the routes of [[add_upload_routes]].
 ///
 /// Check first whether the client may upload. Whoever knows the address of an
-/// upload can continue or cancel it, so its random name is a secret. Each part is limited by
-/// [[MAX_BODY]], so clients have to use a chunk size of 2 MiB or less.
+/// upload can continue or cancel it, so its random name is a secret. Each part
+/// is limited by [[MAX_BODY]], so clients have to use a chunk size of 2 MiB or
+/// less.
 ///
 /// Args:
 ///     req: The request.
