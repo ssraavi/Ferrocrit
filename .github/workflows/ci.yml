@@ -47,7 +47,7 @@ jobs:
           # Pull requests start from the compiler cache of `main`, so the
           # first run there with a new compiler always fills it.
           if [ "$GITHUB_REF" = refs/heads/main ]; then
-            query="key=blood-$toolchain-&ref=$GITHUB_REF"
+            query="key=blood-tests-$toolchain-&ref=$GITHUB_REF"
             caches=$(gh api "$api/caches?$query" --jq .total_count)
             if [ "$caches" -eq 0 ]; then needed=true; fi
           fi
@@ -57,70 +57,127 @@ jobs:
             echo "toolchain=$toolchain"
           } | tee -a "$GITHUB_OUTPUT"
 
-  check:
+  tests:
     needs: plan
     if: needs.plan.outputs.needed == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CACHE: blood-${{ needs.plan.outputs.toolchain }}-
-      SOURCES: ${{ needs.plan.outputs.sources }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - name: Start the database servers
+      - uses: ./.github/actions/compile
+        with:
+          cache: tests
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood check
+            blood lint
+            blood test
+
+  live:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/compile
+        with:
+          cache: live
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood build --dev examples.chat.main -o build/chat
+      - run: python3 tools/live.py build/chat
+
+  databases:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start the servers
         run: |
           mkdir -p build
           nohup python3 tools/databases.py start > build/servers.log 2>&1 &
-      # Reads the version pinned in workspace.blood.
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
-      - id: cache
-        uses: actions/cache/restore@v6
+      - uses: ./.github/actions/compile
         with:
-          path: ~/.cache/blood
-          key: ${{ env.CACHE }}${{ env.SOURCES }}
-          restore-keys: ${{ env.CACHE }}
-      - run: blood pkg fetch
-      - run: blood check
-      - run: blood lint
-      - run: blood test
-      - name: Build the applications
-        run: |
-          build() { blood build --dev "$1" -o "build/$2"; }
-          build examples.hello_world.main hello
-          build examples.chat.main chat
-          build examples.shop.main shop
-          build bench.todo.main todo
-          build bench.micro.main micro
-          build tests.notes.main notes
-          build tests.databases.main databases
-      # Each cache is large, so only `main` replaces the one it has.
-      - if: >-
-          github.ref == 'refs/heads/main'
-          || steps.cache.outputs.cache-matched-key == ''
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.cache/blood
-          key: ${{ steps.cache.outputs.cache-primary-key }}
-      - run: python3 tools/live.py build/chat
-      - name: Check the databases
-        run: python3 tools/databases.py check build/databases
+          cache: databases
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood build --dev tests.databases.main -o build/databases
+      - run: python3 tools/databases.py check build/databases
       - if: failure()
         run: cat build/servers.log
+
+  models:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/compile
+        with:
+          cache: models
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood build --dev tests.notes.main -o build/notes
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: tests/models/package-lock.json
-      - name: Run the Tear models
-        working-directory: tests/models
+      - working-directory: tests/models
         run: |
           npm ci
           npm run test:tear -- --runs 100
-      - name: Record the pass
-        run: echo "$GITHUB_SHA" > build/verified
+
+  examples:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/compile
+        with:
+          cache: examples
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood build --dev examples.hello_world.main -o build/hello
+            blood build --dev examples.shop.main -o build/shop
+
+  benchmarks:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/compile
+        with:
+          cache: benchmarks
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood build --dev bench.todo.main -o build/todo
+            blood build --dev bench.micro.main -o build/micro
+
+  # Records the pass for `plan`. Branch rules can require this job alone.
+  verified:
+    needs: [plan, tests, live, databases, models, examples, benchmarks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "$GITHUB_SHA" > verified
       - uses: actions/upload-artifact@v7
         with:
-          name: verified-${{ env.SOURCES }}
-          path: build/verified
+          name: verified-${{ needs.plan.outputs.sources }}
+          path: verified
           retention-days: 90

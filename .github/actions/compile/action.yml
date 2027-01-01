@@ -1,0 +1,44 @@
+name: Compile
+description: >-
+  Installs the Blood version that workspace.blood pins and runs commands with
+  the compiler cache of earlier runs.
+inputs:
+  cache:
+    description: Names the cache. Give each job its own, so that none evicts another's work.
+    required: true
+  toolchain:
+    description: The Blood version.
+    required: true
+  sources:
+    description: Identifies the sources that are compiled.
+    required: true
+  run:
+    description: The commands.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
+    - id: cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/blood
+        key: blood-${{ inputs.cache }}-${{ inputs.toolchain }}-${{ inputs.sources }}
+        restore-keys: blood-${{ inputs.cache }}-${{ inputs.toolchain }}-
+    - shell: bash
+      run: blood pkg fetch
+    - shell: bash
+      env:
+        COMMANDS: ${{ inputs.run }}
+      run: |
+        mkdir -p build
+        bash -euxo pipefail -c "$COMMANDS"
+    # Pull requests start from the cache of `main`, which alone replaces it.
+    - if: >-
+        steps.cache.outputs.cache-hit != 'true'
+        && (github.ref == 'refs/heads/main'
+        || steps.cache.outputs.cache-matched-key == '')
+      uses: actions/cache/save@v6
+      with:
+        path: ~/.cache/blood
+        key: ${{ steps.cache.outputs.cache-primary-key }}
