@@ -89,7 +89,8 @@ pub fn add_upload_routes(mut api: Api, config: UploadConfig) {
 
 /// Answers a request to one of the routes of [[add_upload_routes]].
 ///
-/// Check first whether the client may upload. Each part is limited by
+/// Check first whether the client may upload. Whoever knows the address of an
+/// upload can continue or cancel it, so its random name is a secret. Each part is limited by
 /// [[MAX_BODY]], so clients have to use a chunk size of 2 MiB or less.
 ///
 /// Args:
@@ -218,7 +219,7 @@ priv fn receive_part(req: http.Request, config: UploadConfig) -> UploadStep
     let path = path_of(req, config)?
     let info = info_of(path)?
     let part = req.body_bytes()
-    // `offset` is at most the size once it matches the file.
+    // The first test keeps the subtraction from going below zero.
     if offset > info.size || part.len() > info.size - offset {
         fail ApiError.new(413, "The part goes past the end of the file.")
     }
