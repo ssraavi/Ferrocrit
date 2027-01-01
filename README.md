@@ -5,8 +5,8 @@ routes, Pydantic-style validation, OpenAPI 3.1, WebSockets, HTTP/2 and a
 Django-style ORM.
 
 <a href="https://buymeacoffee.com/ssraavi">
-  <img alt="Buy me a coffee" height="40"
-    src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png">
+  <img alt="Buy me grapes" height="40"
+    src="https://img.shields.io/badge/%F0%9F%8D%87_Buy_me_grapes-6f2da8?style=for-the-badge">
 </a>
 
 > **Experimental.** Most of it is new, and Blood itself is pre-alpha.
