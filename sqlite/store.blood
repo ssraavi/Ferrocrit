@@ -47,7 +47,7 @@ priv struct Store {
 
 /// Opens the writer and prepares the pool.
 priv fn open_store(path: str, options: OpenOptions) -> Store
-    needs { std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
     let writer = open_writer(path, options)?
     Store {
         path: path.clone(),
@@ -92,8 +92,13 @@ priv fn configure(
     move db: bsqlite.Database,
     options: OpenOptions,
     move pragmas: Vec<str>,
-) -> Connection needs { std.sys.Fs } fails { sql.Error } {
+) -> Connection needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
     db.set_busy_timeout(std.time.millis(options.busy_ms))
+    // SQL's `random()` fails on a connection without a seed.
+    if (try db.seed_random()) is .Err(problem) {
+        bsqlite.Database.close(move db)
+        fail plain_error(problem)
+    }
     pragmas.push("PRAGMA cache_size = -${options.cache_kib}")
     for pragma in pragmas {
         let outcome = try db.exec(pragma)
@@ -108,7 +113,7 @@ priv fn configure(
 
 /// Opens the connection used for writes.
 priv fn open_writer(path: str, options: OpenOptions) -> Connection
-    needs { std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
     if path.is_empty() {
         let db = bsqlite.Database.open_memory_rw() catch {
             problem => fail plain_error(problem),
@@ -134,7 +139,7 @@ priv fn open_writer(path: str, options: OpenOptions) -> Connection
 /// The data of a database in memory is gone with its connection, so that
 /// one is not reopened.
 priv fn ensure_writer(store: Store, mut slot: Vec<Connection>)
-    needs { std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
     if !slot.is_empty() { return }
     if store.path.is_empty() { fail sql.Error.Connection }
     slot.push_linear(open_writer(store.path, store.options)?)
@@ -149,7 +154,7 @@ priv fn empty_connection(mut slot: Vec<Connection>) needs { std.sys.Fs } {
 
 /// Runs a statement on the writer, committing it on its own.
 priv fn write_alone(store: Store, text: str, params: [sql.Val]) -> Written
-    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     take_turn(store)?
     let result = on_writer(store, text, params)
     hand_over(store)
@@ -158,7 +163,12 @@ priv fn write_alone(store: Store, text: str, params: [sql.Val]) -> Written
 
 /// Runs a statement on the writer; the caller has its turn.
 priv fn on_writer(store: Store, text: str, params: [sql.Val])
-    -> Result<Written, sql.Error> needs { std.sys.Clock, std.sys.Fs } {
+    -> Result<Written, sql.Error>
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+    } {
     store.writer.with { mut slot =>
         try write_in(store, mut slot, text, params)
     }
@@ -170,7 +180,12 @@ priv fn write_in(
     mut slot: Vec<Connection>,
     text: str,
     params: [sql.Val],
-) -> Written needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+) -> Written
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+    } fails { sql.Error } {
     ensure_writer(store, mut slot)?
     let result = try run_counted(mut slot[0], text, params)
     if slot[0].db.is_poisoned() { empty_connection(mut slot) }
@@ -180,7 +195,7 @@ priv fn write_in(
 /// Runs a query on an idle reader, or on the writer when there is none.
 priv fn read(store: Store, text: str, params: [sql.Val])
     -> ferro.orm.Cells
-    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     match move take_reader(store) {
         .Some(slot) => {
             let result = try run(mut slot[0], text, params)
@@ -203,7 +218,7 @@ priv fn read(store: Store, text: str, params: [sql.Val])
 /// Opening fails while a new database has nothing on disk yet. The writer
 /// answers those reads.
 priv fn take_reader(store: Store) -> Option<Vec<Connection>>
-    needs { std.sys.Fs } {
+    needs { std.sys.Fs, std.sys.Random } {
     if store.path.is_empty() { return .None }
     let idle = store.readers.with { mut readers =>
         (try readers.pop_linear()).ok()
@@ -226,7 +241,7 @@ priv fn take_reader(store: Store) -> Option<Vec<Connection>>
 
 /// Opens a connection used only for reads.
 priv fn open_reader(path: str, options: OpenOptions) -> Connection
-    needs { std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
     let db = bsqlite.Database.open(path) catch {
         problem => fail plain_error(problem),
     }
@@ -235,7 +250,7 @@ priv fn open_reader(path: str, options: OpenOptions) -> Connection
 
 /// Runs several statements on the writer.
 priv fn run_script(store: Store, text: str)
-    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     take_turn(store)?
     let result = store.writer.with { mut slot =>
         try script_in(store, mut slot, text)
@@ -246,7 +261,7 @@ priv fn run_script(store: Store, text: str)
 
 /// Runs several statements while holding the writer.
 priv fn script_in(store: Store, mut slot: Vec<Connection>, text: str)
-    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     ensure_writer(store, mut slot)?
     slot[0].db.set_clock_wall_ns(std.sys.Clock.wall().ns)
     let failure: Option<sql.Error> = match (try slot[0].db.exec(text)) {

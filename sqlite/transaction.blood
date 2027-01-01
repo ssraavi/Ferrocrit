@@ -8,7 +8,12 @@ namespace ferro.sqlite
 ///
 /// Returns:
 ///     The number of the transaction.
-priv fn begin_tx(store: Store) -> u64 needs { std.sys.Clock, std.sys.Fs }
+priv fn begin_tx(store: Store) -> u64
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+    }
     fails { sql.Error } {
     take_turn(store)?
     let started = on_writer(store, "BEGIN IMMEDIATE", [])
@@ -30,7 +35,12 @@ priv fn check_tx(store: Store, tx: u64) fails { sql.Error } {
 
 /// Runs a statement in a transaction.
 priv fn write_tx(store: Store, tx: u64, text: str, params: [sql.Val])
-    -> Written needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    -> Written
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+    } fails { sql.Error } {
     check_tx(store, tx)?
     let result = on_writer(store, text, params)
     result?
@@ -38,14 +48,14 @@ priv fn write_tx(store: Store, tx: u64, text: str, params: [sql.Val])
 
 /// Commits a transaction. When that fails, it still has to be rolled back.
 priv fn commit_tx(store: Store, tx: u64)
-    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     let _ = write_tx(store, tx, "COMMIT", [])?
     end_tx(store)
 }
 
 /// Undoes a transaction and frees the writer, even if undoing fails.
 priv fn rollback_tx(store: Store, tx: u64)
-    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     check_tx(store, tx)?
     let undone = on_writer(store, "ROLLBACK", [])
     if undone is .Err(_) {

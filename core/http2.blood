@@ -64,6 +64,7 @@ pub fn serve_http2(config: Http2Config, certificate: Option<Certificate>)
         std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
+        tls.Tls,
     }
     fails { ServeError } {
     let router = http.compile_app() catch {
@@ -142,9 +143,10 @@ priv fn close_hub(move hub: Hub) needs { std.sys.Net } {
 }
 
 /// Releases the keys of a TLS server, if there is one.
-priv fn close_identity(move identity: Option<tls.TlsServer>) {
+priv fn close_identity(move identity: Option<tls.Server>)
+    needs { tls.Tls } {
     match move identity {
-        .Some(server) => server.close(),
+        .Some(server) => tls.Tls.close_server(move server),
         .None => {}
     }
 }
@@ -198,7 +200,7 @@ priv fn accept_clients(
 
 /// Prepares a certificate, if there is one.
 priv fn open_identity(certificate: Option<Certificate>)
-    -> Option<tls.TlsServer> fails { ServeError } {
+    -> Option<tls.Server> needs { tls.Tls } fails { ServeError } {
     if certificate is .Some(pem) {
         .Some(move open_certificate(pem, ["h2", "http/1.1"])?)
     } else {
@@ -209,7 +211,7 @@ priv fn open_identity(certificate: Option<Certificate>)
 /// Serves connections until there are no more.
 ///
 /// Each thread prepares the certificate for itself, because threads cannot
-/// share a `tls.TlsServer`.
+/// share a `tls.Server`.
 priv fn answer_clients(
     hub: Hub,
     router: http.Router,
@@ -221,6 +223,7 @@ priv fn answer_clients(
         std.sys.Net,
         std.sys.Poll,
         std.sys.Random,
+        tls.Tls,
     } {
     let identity = open_identity(certificate) ?? return
     defer close_identity(move identity)
@@ -238,7 +241,7 @@ priv fn answer_clients(
 priv fn answer_client(
     hub: Hub,
     router: http.Router,
-    identity: Option<tls.TlsServer>,
+    identity: Option<tls.Server>,
     move fd: std.os.Fd,
 )
     needs {
@@ -247,6 +250,7 @@ priv fn answer_client(
         std.sys.Net,
         std.sys.Poll,
         std.sys.Random,
+        tls.Tls,
     }
     fails { http.FetchError } {
     let config = http.H2Config {
@@ -286,7 +290,7 @@ priv enum Step {
 
 /// Waits for the next request of an HTTP/2 client.
 priv fn next_step(mut peer: http.H2Socket, limit: u64) -> Step
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls }
     fails { http.FetchError } {
     try {
         match peer.next(limit)? {
@@ -311,7 +315,7 @@ priv fn answer_stream(
     hub: Hub,
     router: http.Router,
     move peer: http.H2Socket,
-) needs { http.App, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+) needs { http.App, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
     let heard = std.sys.Clock.now()
     loop {
         let now = std.sys.Clock.now()

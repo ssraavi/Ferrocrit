@@ -42,20 +42,25 @@ priv fn read_pem(path: str) -> str needs { std.sys.Fs }
 /// Returns:
 ///     The configuration of the TLS server.
 priv fn open_certificate(certificate: Certificate, protocols: Vec<str>)
-    -> tls.TlsServer fails { ServeError } {
-    try {
-        // Without names, the identity serves every host name.
-        let identity = tls.ServerIdentity.from_pem(
-            certificate.chain,
-            certificate.key,
-            [],
-        )?
-        tls.TlsServer.from_config(tls.ServerConfig {
-            identities: [identity],
-            fallback: .Some(0),
-            alpn: protocols.clone(),
-        })?
-    } catch {
+    -> tls.Server needs { tls.Tls } fails { ServeError } {
+    // Without names, the identity serves every host name.
+    let identity = tls.ServerIdentity.from_pem(
+        certificate.chain,
+        certificate.key,
+        [],
+    ) catch { problem => fail ServeError.Certificate(problem) }
+    let config = tls.ServerConfig {
+        identities: [identity],
+        fallback: .Some(0),
+        alpn: protocols.clone(),
+    }
+    tls.Tls.open_server(move config) catch {
+        tls.Error.Cert { .. }
+        | tls.Error.Alert { .. }
+        | tls.Error.Protocol { .. }
+        | tls.Error.Truncated { .. }
+        | tls.Error.Io { .. }
+        | tls.Error.Disabled => fail ServeError.Tls,
         problem => fail ServeError.Certificate(problem),
     }
 }

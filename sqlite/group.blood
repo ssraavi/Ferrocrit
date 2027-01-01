@@ -73,7 +73,7 @@ priv fn can_share(text: str) -> bool {
 
 /// Runs a statement on the writer, in a shared commit when others wait.
 priv fn write(store: Store, text: str, params: [sql.Val]) -> Written
-    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     if !can_share(text) { return write_alone(store, text, params)? }
     match move join_queue(store, false, text, params)? {
         .Done(result) => result?,
@@ -181,7 +181,7 @@ priv fn drop_job(move job: Job) {
 
 /// Runs the caller's statement with every waiting one, then hands over.
 priv fn lead(store: Store, text: str, params: [sql.Val]) -> Written
-    needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     let jobs = store.queue.with { mut queue => take_shared(mut queue) }
     let result = store.writer.with { mut slot =>
         run_all(store, mut slot, text, params, move jobs)
@@ -245,7 +245,12 @@ priv fn run_all(
     text: str,
     params: [sql.Val],
     move jobs: Vec<Job>,
-) -> Result<Written, sql.Error> needs { std.sys.Clock, std.sys.Fs } {
+) -> Result<Written, sql.Error>
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+    } {
     let end = if jobs.is_empty() {
         GroupEnd.Undone
     } else {
@@ -302,7 +307,12 @@ priv fn commit_group(
     text: str,
     params: [sql.Val],
     jobs: [Job],
-) -> GroupEnd needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+) -> GroupEnd
+    needs {
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+    } fails { sql.Error } {
     ensure_writer(store, mut slot)?
     // A script left it open; it is not this group's to end.
     if slot[0].db.is_in_transaction() { return .Undone }

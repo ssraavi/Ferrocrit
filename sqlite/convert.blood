@@ -63,6 +63,7 @@ priv fn plain_error(problem: bsqlite.Error) -> sql.Error {
         | .Corrupt
         | .InvalidHeader
         | .ResourceLimit
-        | .Full => .Internal,
+        | .Full
+        | .UnseededRandom => .Internal,
     }
 }

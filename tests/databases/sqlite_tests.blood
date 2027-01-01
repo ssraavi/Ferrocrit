@@ -26,17 +26,29 @@ layer Guard(calls: std.sync.Shared<std.sync.Atomic<u64>>): ferro.orm.Listener {
 }
 
 test "queries follow foreign keys" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } { check_relations()? }
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } { check_relations()? }
 }
 
 test "hand-written queries return their rows" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } {
         check_raw_queries()?
     }
 }
 
 test "updates and deletes through a join affect only the main table" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } {
         seed_blog()?
         let of_ann = ferro.orm.join<Post, Author>(
             ferro.orm.objects<Post>(),
@@ -50,7 +62,11 @@ test "updates and deletes through a join affect only the main table" {
 }
 
 test "deleting a row deletes the ones that refer to it" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } {
         seed_blog()?
         let ann = ferro.orm.objects<Author>()
             .filter(ferro.orm.col("name").eq("Ann"))
@@ -60,15 +76,27 @@ test "deleting a row deletes the ones that refer to it" {
 }
 
 test "reports aggregate, group and rank" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } { check_reports()? }
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } { check_reports()? }
 }
 
 test "many rows are written and read in batches" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } { check_bulk()? }
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } { check_bulk()? }
 }
 
 test "a cursor continues from a token" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } {
         seed_blog()?
         let posts = ferro.orm.objects<Post>()
         let first = posts.clone().cursor(2)
@@ -86,11 +114,19 @@ test "a cursor continues from a token" {
 }
 
 test "an upsert inserts or overwrites" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } { check_upsert()? }
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } { check_upsert()? }
 }
 
 test "transactions commit, roll back and nest" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } {
         check_transactions()?
     }
 }
@@ -148,6 +184,7 @@ test "listeners hear about writes and can refuse them" {
     defer std.sync.Shared.release_atomic(move calls)
     provide {
         std.sys.Clock.Live,
+        std.sys.Random.Live,
         ferro.sqlite.Memory,
         Guard(calls),
         ferro.orm.Observed,
@@ -164,7 +201,11 @@ test "listeners hear about writes and can refuse them" {
 }
 
 test "migrations run once, in order, and can be undone" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } {
         assert ferro.orm.migrate(history())? == [1i64, 2i64]
         assert ferro.orm.migrate(history())?.is_empty()
         assert ferro.orm.revert(history(), 1)? == [2i64]
@@ -180,7 +221,11 @@ test "migrations run once, in order, and can be undone" {
 }
 
 test "a failed migration leaves nothing behind" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } {
         let steps = history()
         steps[1].up.push("INSERT INTO things VALUES (1)")
         assert (try ferro.orm.migrate(steps)) is .Err(.Failed(_))
@@ -190,7 +235,11 @@ test "a failed migration leaves nothing behind" {
 }
 
 test "missing tables and columns are found" {
-    provide { std.sys.Clock.Live, ferro.sqlite.Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } {
         let tables: Vec<ferro.orm.TableDef> = [ferro.orm.table_def<Author>(),
             ferro.orm.table_def<Post>()]
         ferro.orm.Backend.script(

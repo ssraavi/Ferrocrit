@@ -212,18 +212,13 @@ pub fn QuerySet.exists<M: Model>(move set: QuerySet<M>) -> bool
 pub fn QuerySet.create<M: Model>(set: QuerySet<M>, object: M) -> M
     from {} needs { Backend } fails { Error } {
     let values = Model.values(object)
-    let stored: Option<M> = .None
     try {
-        let _ = observed(set.plan.table, .Create, values.view_of(), { =>
-            stored = .Some(insert_one<M>(object, values)?)
-            1
-        })?
+        let change = announce(set.plan.table, .Create, values.view_of())?
+        let stored: M = insert_one<M>(object, values)?
+        conclude(move change, 1)?
+        stored
     } catch {
         problem => fail Error.Database(problem),
-    }
-    match move stored {
-        .Some(row) => row,
-        .None => fail Error.DoesNotExist,
     }
 }
 

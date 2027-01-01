@@ -440,9 +440,10 @@ impl Validate for str {
 ///
 /// Returns:
 ///     The transformed string.
-pub fn transform_text(text: str, config: ModelConfig) -> str {
+pub fn transform_text(text: str, config: ModelConfig) -> str
+    from {} {
     let out = if config.str_strip_whitespace {
-        text.trim()
+        text.trim().clone()
     } else {
         text.clone()
     }

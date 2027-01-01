@@ -59,6 +59,7 @@ pub fn run(args: Vec<str>, project: Project) -> u8
         std.sys.Signals,
         std.sys.Stdio,
         std.tasks.Tasks,
+        tls.Tls,
     } {
     let command = if args.is_empty() { "help" } else { args[0].clone() }
     try {
@@ -151,6 +152,7 @@ priv fn serve(args: Vec<str>, project: Project)
         std.sys.Signals,
         std.sys.Stdio,
         std.tasks.Tasks,
+        tls.Tls,
     }
     fails { Failure } {
     let config = read_flags(args, project.server)?
