@@ -1,0 +1,147 @@
+/// Checks sessions that are kept in the database.
+namespace tests.databases
+
+priv const LOG_IN: u32 = 0
+priv const WHO: u32 = 1
+priv const RENAME: u32 = 2
+priv const LOG_OUT: u32 = 3
+
+/// An application that only knows who is logged in.
+priv layer Door(max_age: u64): ferro.core.App
+    needs { ferro.orm.Backend, std.sys.Clock, std.sys.Random } {
+    fn info() -> ferro.openapi.Info {
+        ferro.openapi.Info { title: "Door", version: "1.0.0" }
+    }
+
+    fn routes(mut api: ferro.core.Api) {
+        let login = api.route(.Post, "/login/{owner}", "login")
+            .path<str>("owner")
+        api.add(move login)
+        api.add(api.route(.Get, "/who", "who"))
+        api.add(api.route(.Post, "/rename", "rename"))
+        api.add(api.route(.Post, "/logout", "logout"))
+    }
+
+    fn handle(mut req: http.Request, route: u32) -> http.Response
+        fails { ferro.core.ApiError } {
+        let config = ferro.core.StoredSessionConfig { max_age }
+        match route {
+            LOG_IN => {
+                let owner = ferro.core.path<str>(req, 0)?
+                let session = ferro.core.Session.new()
+                session.set("name", "é $owner")
+                ferro.core.start_session(
+                    ferro.core.text(200, "in"),
+                    owner,
+                    session,
+                    config,
+                )?
+            }
+            WHO => match ferro.core.find_session(req, config)? {
+                .Some(found) => ferro.core.text(
+                    200,
+                    found.session().get("name") ?? "",
+                ),
+                .None => ferro.core.text(401, "nobody"),
+            },
+            RENAME => {
+                let found = ferro.core.find_session(req, config)?
+                    ?? fail ferro.core.ApiError.not_found("No session")
+                let session = found.session()
+                session.set("name", "new")
+                let kept = found.replace(session)?
+                ferro.core.text(200, "$kept")
+            }
+            LOG_OUT => ferro.core.end_session(
+                ferro.core.text(200, "out"),
+                req,
+                config,
+            )?,
+            _ => fail ferro.core.ApiError.internal(),
+        }
+    }
+}
+
+/// Logs in and returns the header with the cookie.
+priv fn cookie_for(owner: str) -> str needs { http.App } {
+    let answer = http.call(.Post, "/login/$owner")
+    assert answer.status == 200
+    let sent = answer.header("Set-Cookie") ?? ""
+    assert sent.contains("HttpOnly") && sent.contains("Secure")
+    "Cookie: ${sent.split(";")[0]}\r\n"
+}
+
+/// Returns the name in the session that a cookie opens.
+priv fn name_for(cookie: str) -> str needs { http.App } {
+    let answer = http.call(.Get, "/who", cookie)
+    std.bytes.to_str(answer.body.as_bytes()) ?? ""
+}
+
+/// Checks that sessions open, change and end for every copy of a cookie.
+priv fn check_sessions()
+    needs { ferro.orm.Backend, std.sys.Clock, std.sys.Random }
+    fails {
+        ferro.core.ApiError,
+        ferro.openapi.DocumentError,
+        ferro.orm.Error,
+    } {
+    ferro.orm.create_tables([
+        ferro.orm.table_def<ferro.core.StoredSession>(),
+    ])?
+    provide { Door(60), ferro.core.Adapter } {
+        let phone = cookie_for("1")
+        let laptop = cookie_for("1")
+        let other = cookie_for("2")
+        assert phone != laptop
+        assert name_for(phone) == "é 1" && name_for(other) == "é 2"
+        assert name_for("") == "nobody"
+        // What the table holds does not open a session.
+        for row in ferro.orm.objects<ferro.core.StoredSession>().all()? {
+            assert name_for("Cookie: session=${row.digest}\r\n") == "nobody"
+        }
+        assert http.call(.Post, "/rename", phone).status == 200
+        assert name_for(phone) == "new" && name_for(laptop) == "é 1"
+        assert http.call(.Post, "/logout", phone).status == 200
+        assert name_for(phone) == "nobody" && name_for(laptop) == "é 1"
+        assert ferro.core.end_sessions("1")? == 1
+        assert name_for(laptop) == "nobody" && name_for(other) == "é 2"
+        assert ferro.core.delete_expired_sessions()? == 0
+    }
+    provide { Door(0), ferro.core.Adapter } {
+        assert name_for(cookie_for("3")) == "nobody"
+        assert ferro.core.delete_expired_sessions()? == 1
+    }
+}
+
+/// Runs [[check_sessions]] and reports any problem as a database problem.
+priv fn try_sessions() -> Result<(), ferro.orm.Error>
+    needs { ferro.orm.Backend, std.sys.Clock, std.sys.Random } {
+    let done: Option<()> = try check_sessions()
+    match done {
+        .Some(_) => .Ok(()),
+        .None => .Err(.Database(.Internal)),
+    }
+}
+
+test "sessions end when the server says so" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } { assert try_sessions() is .Ok(_) }
+}
+
+test "sql makes random numbers" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        ferro.sqlite.Memory,
+    } {
+        let cells = ferro.orm.Backend.fetch(
+            .Read,
+            "SELECT random() <> random()",
+            [],
+        )?
+        assert cells.next<i64>()? == 1
+    }
+}

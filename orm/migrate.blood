@@ -41,9 +41,12 @@ pub struct AppliedMigration {
 }
 
 /// Returns a digest of the statements of a migration.
+///
+/// It is stored, so it must never change; the digests of `std.hash` may
+/// differ between versions of Blood.
 priv fn checksum_of(migration: Migration) -> str {
     let text = std.text.join(migration.up, "\0")
-    "${std.hash.wyhash(text, 0)}"
+    std.enc.hex_str(std.crypto.sha256(text))
 }
 
 /// Reads which migrations have run, creating their table first.

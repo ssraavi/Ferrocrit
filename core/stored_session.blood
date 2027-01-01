@@ -1,0 +1,199 @@
+/// Sessions kept in the database, which the server can end at any time.
+///
+/// The cookie holds a random token. The database holds only its digest, so
+/// a copy of the table opens no session.
+namespace ferro.core
+
+/// How stored sessions are sent and how long they last.
+pub struct StoredSessionConfig {
+    pub cookie: str = "session",
+    /// Seconds until a session ends after the login.
+    pub max_age: u64 = 1_209_600,
+    /// Sends the cookie only over HTTPS. Browsers treat `localhost` as safe.
+    pub secure: bool = true,
+}
+
+/// A row of `ferro_sessions`; create the table with a migration, or with
+/// `ferro.orm.create_tables`.
+@derive(ferro.orm.Model, Eq, Show)
+@ferro.orm.Model(table: "ferro_sessions", ordering: "digest")
+pub struct StoredSession {
+    /// SHA-256 of the token, in hexadecimal digits.
+    @ferro.orm.Model(primary_key: true, max_length: 64)
+    pub digest: str,
+    /// Who logged in, such as the id of a user.
+    @ferro.orm.Model(index: true, max_length: 190)
+    pub owner: str,
+    /// Seconds since 1970 at which the session ends.
+    @ferro.orm.Model(index: true)
+    pub expires_at: i64,
+    /// The values, as JSON; read them with [[StoredSession.session]].
+    pub data: str,
+}
+
+/// Random bytes of a token.
+priv const TOKEN_SIZE: u64 = 32
+
+/// Returns the digest under which a token is stored.
+priv fn digest_of(token: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(token))
+}
+
+/// Returns the current time in seconds since 1970.
+priv fn unix_now() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+/// Selects the sessions with a digest.
+priv fn sessions_with(digest: str) -> ferro.orm.QuerySet<StoredSession> {
+    ferro.orm.objects<StoredSession>()
+        .filter(ferro.orm.col("digest").eq(digest))
+}
+
+/// Starts a session, as at a login.
+///
+/// It always makes a new token, so a token that someone planted in the
+/// browser before the login is worth nothing.
+///
+/// Args:
+///     response: The response to extend with the cookie.
+///     owner: Who logs in; [[end_sessions]] finds the session by it.
+///     session: Values to keep on the server.
+///     config: The settings.
+///
+/// Returns:
+///     The response.
+pub fn start_session(
+    move response: http.Response,
+    owner: str,
+    session: Session,
+    config: StoredSessionConfig,
+) -> http.Response
+    needs { ferro.orm.Backend, std.sys.Clock, std.sys.Random }
+    fails { ApiError } {
+    let random = std.sys.Random.bytes(TOKEN_SIZE)
+        ?? fail ApiError.internal()
+    let token = std.enc.base64_str(random.view_of(), .UrlNoPad)
+    let row = StoredSession {
+        digest: digest_of(token),
+        owner: owner.clone(),
+        expires_at: unix_now() + config.max_age.to_i64(),
+        data: ferro.validation.to_json(session.values),
+    }
+    let _ = ferro.orm.objects<StoredSession>().create(row) catch {
+        problem => fail ApiError.from_orm(problem),
+    }
+    with_token(move response, token, config.max_age, config)?
+}
+
+/// Adds the cookie with a token to a response.
+priv fn with_token(
+    move response: http.Response,
+    token: str,
+    max_age: u64,
+    config: StoredSessionConfig,
+) -> http.Response fails { ApiError } {
+    let options = http.CookieOptions {
+        secure: config.secure,
+        max_age: .Some(max_age),
+    }
+    let header = http.Cookie.format(config.cookie, token, options)
+        ?? fail ApiError.internal()
+    response.with_added_header("Set-Cookie", header)
+}
+
+/// Finds the session of a request.
+///
+/// Args:
+///     req: The request.
+///     config: The settings it was started with.
+///
+/// Returns:
+///     The session; `.None` when there is none, or when it has ended.
+pub fn find_session(req: http.Request, config: StoredSessionConfig)
+    -> Option<StoredSession> needs { ferro.orm.Backend, std.sys.Clock }
+    fails { ApiError } {
+    let token = cookie(req, config.cookie) ?? return .None
+    let now = unix_now()
+    sessions_with(digest_of(token))
+        .filter(ferro.orm.col("expires_at").gt(now))
+        .first() catch { problem => fail ApiError.from_orm(problem) }
+}
+
+/// Returns the values of a stored session.
+pub fn StoredSession.session(stored: StoredSession) -> Session {
+    parse_session(stored.data) ?? Session.new()
+}
+
+/// Replaces the values of a stored session; it still ends when it would.
+///
+/// Args:
+///     stored: The session, from [[find_session]].
+///     session: The new values.
+///
+/// Returns:
+///     Whether the session still existed.
+pub fn StoredSession.replace(stored: StoredSession, session: Session) -> bool
+    needs { ferro.orm.Backend } fails { ApiError } {
+    let text = ferro.validation.to_json(session.values)
+    let changed = sessions_with(stored.digest)
+        .update([ferro.orm.assign("data", text)]) catch {
+            problem => fail ApiError.from_orm(problem),
+        }
+    changed > 0
+}
+
+/// Ends the session of a request, as at a logout.
+///
+/// Copies of the cookie stop working at once.
+///
+/// Args:
+///     response: The response to extend, so that the cookie is deleted.
+///     req: The request.
+///     config: The settings.
+///
+/// Returns:
+///     The response.
+pub fn end_session(
+    move response: http.Response,
+    req: http.Request,
+    config: StoredSessionConfig,
+) -> http.Response needs { ferro.orm.Backend } fails { ApiError } {
+    if cookie(req, config.cookie) is .Some(token) {
+        let _ = delete_sessions(sessions_with(digest_of(token)))?
+    }
+    with_token(move response, "", 0, config)?
+}
+
+/// Ends every session of one owner, for example after a new password.
+///
+/// Returns:
+///     How many sessions it ended.
+pub fn end_sessions(owner: str) -> i64 needs { ferro.orm.Backend }
+    fails { ApiError } {
+    delete_sessions(
+        ferro.orm.objects<StoredSession>()
+            .filter(ferro.orm.col("owner").eq(owner)),
+    )?
+}
+
+/// Deletes the rows of sessions that have expired; run it now and then.
+///
+/// Expired sessions are never accepted, so this only saves space.
+///
+/// Returns:
+///     How many rows it deleted.
+pub fn delete_expired_sessions() -> i64
+    needs { ferro.orm.Backend, std.sys.Clock } fails { ApiError } {
+    let now = unix_now()
+    delete_sessions(
+        ferro.orm.objects<StoredSession>()
+            .filter(ferro.orm.col("expires_at").le(now)),
+    )?
+}
+
+/// Deletes the selected sessions.
+priv fn delete_sessions(selected: ferro.orm.QuerySet<StoredSession>) -> i64
+    needs { ferro.orm.Backend } fails { ApiError } {
+    selected.delete() catch { problem => fail ApiError.from_orm(problem) }
+}

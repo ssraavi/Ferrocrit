@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "ferro.orm", caps: [.Clock] }
-        Dep { name: "ferro.wire", caps: [.Clock, .Net] }
+        Dep { name: "ferro.wire", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]

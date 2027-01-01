@@ -7,24 +7,32 @@ let config = ferro.mysql.Config {
     user: "app",
     password,
     database: "shop",
+    security: .System,
 }
 provide { ferro.mysql.Open(config) } {
     let users = ferro.orm.objects<User>().all()?
 }
 ```
 
-> The connection is **not encrypted**. Use it on one machine or a private
-> network only.
+> Without `security` the connection is **not encrypted**. Use that on one
+> machine or a private network only.
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `host`, `port` | `127.0.0.1`, 3306 | The server |
 | `max_connections` | 16 | Most connections open at once |
 | `timeout_ms` | 30000 | Longest wait for an answer or a free connection |
+| `security` | `.Plain` | `.System` encrypts and trusts the authorities of the operating system, `.Roots(pem)` only the given ones |
+| `server_name` | `host` | The name that the certificate has to contain |
 | `allow_key_retrieval` | `false` | Asks the server for its public key |
 
-Both `caching_sha2_password` and `mysql_native_password` work. The first needs
-the server's public key once after each start of the server. Someone who
+Encrypted connections use TLS 1.3 and need `tls.Tls`: provide `tls.awslc.Sys`
+and `tls.awslc.Live`, or `tls.Disabled` with `.Plain`. A server that offers no
+TLS is refused; the driver never continues without it.
+
+Both `caching_sha2_password` and `mysql_native_password` work. Without
+encryption, the first needs the server's public key once after each start of
+the server. Someone who
 controls the network could send another key and learn the password, so
 `allow_key_retrieval` is off until you turn it on.
 

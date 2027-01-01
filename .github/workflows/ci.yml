@@ -7,33 +7,178 @@ on:
 
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
+  # A pull request is checked as it will look once merged. After the merge
+  # `main` holds the same files, so their checks don't run again.
+  plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      needed: ${{ steps.plan.outputs.needed }}
+      sources: ${{ steps.plan.outputs.sources }}
+      toolchain: ${{ steps.plan.outputs.toolchain }}
     steps:
-      - uses: actions/checkout@v4
-      # Reads the version pinned in workspace.blood.
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.24
-      - run: blood pkg fetch
-      - run: blood check
-      - run: blood test
-      - run: blood lint
-      - name: Build the applications
+      - uses: actions/checkout@v7
+      - id: plan
+        name: Look for an earlier pass with the same sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          sources=$(git ls-files --stage -- . \
+            ':!*.md' ':!LICENSE*' ':!docs' ':!bench/results' \
+            | sha256sum | cut -c1-40)
+          toolchain=$(sed -nE 's/.*toolchain: "([^"]+)".*/\1/p' \
+            workspace.blood)
+          api="repos/$GITHUB_REPOSITORY/actions"
+          # Forks can upload artifacts too, so theirs don't count.
+          passes=$(gh api "$api/artifacts?name=verified-$sources" --jq "
+            [.artifacts[] | select(.expired | not) | select(
+              .workflow_run.head_repository_id == $REPOSITORY_ID
+            )] | length")
+          needed=true
+          if [ "$passes" -gt 0 ]; then needed=false; fi
+          # Pull requests start from the compiler cache of `main`, so the
+          # first run there with a new compiler always fills it.
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            query="key=store-tests-$toolchain-&ref=$GITHUB_REF"
+            caches=$(gh api "$api/caches?$query" --jq .total_count)
+            if [ "$caches" -eq 0 ]; then needed=true; fi
+          fi
+          {
+            echo "needed=$needed"
+            echo "sources=$sources"
+            echo "toolchain=$toolchain"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  tests:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/compile
+        with:
+          cache: tests
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood check
+            blood lint
+            blood test
+
+  live:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/compile
+        with:
+          cache: live
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood build --dev examples.chat.main -o build/chat
+      - run: python3 tools/live.py build/chat
+
+  databases:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start the servers
         run: |
           mkdir -p build
-          blood build examples.hello_world.main -o build/hello
-          blood build examples.chat.main -o build/chat
-          blood build examples.shop.main -o build/shop
-          blood build bench.todo.main -o build/todo
-          blood build bench.micro.main -o build/micro
-          blood build tests.notes.main -o build/notes
-          blood build tests.databases.main -o build/databases
-      - run: python3 tools/live.py build/chat
+          nohup python3 tools/databases.py start > build/servers.log 2>&1 &
+      - uses: ./.github/actions/compile
+        with:
+          cache: databases
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood build --dev tests.databases.main -o build/databases
+      - run: python3 tools/databases.py check build/databases
+      - if: failure()
+        run: cat build/servers.log
+
+  models:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/compile
+        with:
+          cache: models
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood build --dev tests.notes.main -o build/notes
       - uses: oven-sh/setup-bun@v2
-      - name: Run the Tear models
-        working-directory: tests/models
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/models/package-lock.json
+      - working-directory: tests/models
         run: |
           npm ci
           npm run test:tear -- --runs 100
+
+  examples:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/compile
+        with:
+          cache: examples
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood build --dev examples.hello_world.main -o build/hello
+            blood build --dev examples.shop.main -o build/shop
+
+  benchmarks:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/compile
+        with:
+          cache: benchmarks
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          sources: ${{ needs.plan.outputs.sources }}
+          run: |
+            blood build --dev bench.todo.main -o build/todo
+            blood build --dev bench.micro.main -o build/micro
+
+  # Records the pass for `plan`. Branch rules should require the jobs above:
+  # GitHub counts this one as passed when one of them fails.
+  verified:
+    needs: [plan, tests, live, databases, models, examples, benchmarks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "$GITHUB_SHA" > verified
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified-${{ needs.plan.outputs.sources }}
+          path: verified
+          retention-days: 90

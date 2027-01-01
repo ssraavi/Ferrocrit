@@ -23,6 +23,20 @@ priv fn validated<T: ferro.validation.Validate>(
     }
 }
 
+/// Reads JSON that the application itself wrote earlier.
+///
+/// Args:
+///     text: The JSON text.
+///
+/// Returns:
+///     The value, or `.None` when it is damaged or has another shape.
+priv fn stored_json<T: ferro.validation.Validate>(text: str) -> Option<T>
+    from {} {
+    let value = std.json.Value.parse_bytes(text) ?? return .None
+    let ctx = ferro.validation.Context.for_json("")
+    (try ferro.validation.parse_value<T>(value, mut ctx)).ok()
+}
+
 /// Reads the request body as a validated JSON model.
 ///
 /// Args:

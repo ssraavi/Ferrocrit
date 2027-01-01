@@ -62,7 +62,24 @@ priv fn observed(
     values: [Assignment],
     write: () -> i64 from { write } fails E,
 ) -> i64 needs { Backend } fails { sql.Error, E } {
-    if !Backend.observes() { return write()? }
+    let change = announce(table, kind, values)?
+    let rows = write()?
+    conclude(move change, rows)?
+    rows
+}
+
+/// Tells the listeners that a write is about to start.
+///
+/// Args:
+///     table: The table written to.
+///     kind: What the write does.
+///     values: The values that it stores.
+///
+/// Returns:
+///     What to pass to [[conclude]]; `.None` when nobody listens.
+priv fn announce(table: str, kind: ChangeKind, values: [Assignment])
+    -> Option<Change> needs { Backend } fails { sql.Error } {
+    if !Backend.observes() { return .None }
     let change = Change {
         table: table.clone(),
         kind,
@@ -70,9 +87,14 @@ priv fn observed(
         values: values.to_vec(),
     }
     Backend.notify(change)?
-    let rows = write()?
-    change.phase = .After
-    change.rows = rows
-    Backend.notify(change)?
-    rows
+    .Some(change)
+}
+
+/// Tells the listeners that an announced write changed `rows` rows.
+priv fn conclude(move change: Option<Change>, rows: i64) needs { Backend }
+    fails { sql.Error } {
+    let .Some(done) = move change else { return }
+    done.phase = .After
+    done.rows = rows
+    Backend.notify(done)?
 }

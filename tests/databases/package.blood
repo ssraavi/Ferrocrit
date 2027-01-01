@@ -4,10 +4,21 @@ Package {
     version: "0.1.0"
     entry: "tests.databases.main"
     deps: [
-        Dep { name: "ferro.mongo", caps: [.Clock, .Net, .Random] }
+        Dep {
+            name: "ferro.core"
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep { name: "ferro.mongo", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "ferro.mysql", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "ferro.openapi", caps: [] }
         Dep { name: "ferro.orm", caps: [.Clock] }
-        Dep { name: "ferro.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "ferro.sqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "ferro.wire", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep {
@@ -15,6 +26,29 @@ Package {
             source: .Blood
             caps: [.Clock, .Fs, .Net, .Random]
         }
+        Dep { name: "crypto", source: .Blood }
+        Dep {
+            name: "crypto.awslc"
+            source: .Blood
+            allow_ffi: true
+            caps: [.Random]
+        }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep {
+            name: "tls.awslc"
+            source: .Blood
+            allow_ffi: true
+            caps: [.Fs, .Random]
+        }
     ]
-    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    caps: [
+        .Clock,
+        .Env,
+        .Fs,
+        .Net,
+        .Process,
+        .Random,
+        .Scheduler,
+        .Stdio,
+    ]
 }

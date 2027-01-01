@@ -1,4 +1,4 @@
-/// A blocking TCP connection with timeouts.
+/// A TCP connection with timeouts, plain or encrypted.
 namespace ferro.wire
 
 /// Why an exchange with a server ended.
@@ -10,6 +10,8 @@ pub enum Error {
     Timeout,
     /// The server sent something that the protocol does not allow.
     Malformed,
+    /// The server cannot prove its name, or it offers no encryption.
+    Untrusted,
 }
 
 /// Token of the only descriptor in a poller.
@@ -18,9 +20,17 @@ priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
 /// Bytes requested from the socket at once.
 priv const CHUNK: u64 = 65_536
 
+/// What carries the bytes of a connection.
+priv linear enum Channel {
+    Plain { fd: std.os.Fd },
+    Secure { secure: tls.io.Stream },
+    /// Nothing: a handshake failed and closed the socket.
+    Gone,
+}
+
 /// An open connection.
 pub linear struct Stream {
-    priv fd: std.os.Fd,
+    priv channel: Channel,
     priv poller: std.sys.Poller,
     /// Received bytes; the ones before `at` are used up.
     priv inbox: std.bytes.Bytes,
@@ -69,7 +79,7 @@ priv fn watch(move fd: std.os.Fd, patience: u64) -> Stream
     let ready = try open_poller(fd)
     match ready {
         .Ok(poller) => Stream {
-            fd: move fd,
+            channel: .Plain { fd: move fd },
             poller,
             inbox: std.bytes.Bytes.new(),
             at: 0,
@@ -100,18 +110,141 @@ priv fn open_poller(fd: std.os.Fd) -> std.sys.Poller
     poller
 }
 
+/// Waits until a socket is ready.
+///
+/// Args:
+///     poller: Watches the socket.
+///     fd: The socket.
+///     writing: Whether to wait until it takes bytes too, not only until it
+///         has some.
+///     patience: Longest wait, in nanoseconds.
+///
+/// Returns:
+///     Whether it is ready; `false` after an interruption, when reading
+///     could block forever. Fails with `Timeout` after `patience`.
+priv fn wait_for(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    writing: bool,
+    patience: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let interest = std.sys.Interest.of(.Readable)
+    if writing {
+        interest = interest.with(.Writable)
+        std.sys.Poll.modify_fd(mut poller, fd, TOKEN, interest)
+            ?? fail Error.Closed
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let result = try std.sys.Poll.wait(
+        mut poller,
+        mut events,
+        .Some(patience),
+    )
+    if writing {
+        let readable = std.sys.Interest.of(.Readable)
+        std.sys.Poll.modify_fd(mut poller, fd, TOKEN, readable)
+            ?? fail Error.Closed
+    }
+    match result {
+        .Ok(0) => fail Error.Timeout,
+        .Ok(_) => true,
+        .Err(problem) => {
+            if !problem.is_interrupted() { fail Error.Closed }
+            false
+        }
+    }
+}
+
 /// Closes a connection.
 pub fn Stream.close(move stream: Stream)
-    needs { std.sys.Net, std.sys.Poll } {
-    let Stream { fd, poller, .. } = move stream
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Stream { channel, poller, .. } = move stream
     std.sys.Poll.close(mut poller) ?? ()
-    std.sys.Net.close_quiet(move fd)
+    close_channel(move channel)
+}
+
+/// Closes the socket of a channel, if it has one.
+priv fn close_channel(move channel: Channel)
+    needs { std.sys.Net, tls.Tls } {
+    match move channel {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd),
+        // Nobody is left to tell when the last message cannot be sent.
+        .Secure { secure } => {
+            let _ = secure.shutdown_write().close()
+        }
+        .Gone => {}
+    }
+}
+
+/// Puts a channel back after it was taken out.
+priv fn put_back(mut stream: Stream, move channel: Channel)
+    needs { std.sys.Net, tls.Tls } {
+    close_channel(move std.mem.replace(mut stream.channel, move channel))
 }
 
 /// Sends every byte of `data`.
-pub fn Stream.write(stream: Stream, data: [u8]) needs { std.sys.Net }
-    fails { Error } {
-    std.sys.Net.send(stream.fd, data) catch { _ => fail Error.Closed }
+pub fn Stream.write(mut stream: Stream, data: [u8])
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let taken = std.mem.replace(mut stream.channel, .Gone)
+    let (channel, accepted) = offer(move taken, data)
+    put_back(mut stream, move channel)
+    if !accepted { fail Error.Closed }
+    stream.flush()?
+}
+
+/// Hands bytes to a channel, which may keep encrypted ones for later.
+///
+/// Returns:
+///     The channel, and whether it took the bytes.
+priv fn offer(move channel: Channel, data: [u8]) -> (Channel, bool)
+    needs { std.sys.Net, tls.Tls } {
+    match move channel {
+        .Plain { fd } => {
+            let sent = (try std.sys.Net.send(fd, data)).is_ok()
+            (Channel.Plain { fd: move fd }, sent)
+        }
+        .Secure { secure } => {
+            // Every write is flushed, so the next one is always accepted.
+            let (next, flow) = secure.write(data)
+            (Channel.Secure { secure: move next }, flow is .Moved { .. })
+        }
+        .Gone => (Channel.Gone, false),
+    }
+}
+
+/// Waits until the socket has taken every encrypted byte.
+priv fn Stream.flush(mut stream: Stream)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    loop {
+        let taken = std.mem.replace(mut stream.channel, .Gone)
+        let (channel, flushed) = push_out(move taken)
+        put_back(mut stream, move channel)
+        match flushed {
+            .Done => break,
+            .Failed { .. } => fail Error.Closed,
+            .Pending => {}
+        }
+        let .Secure { secure } = stream.channel else { break }
+        let _ = wait_for(
+            mut stream.poller,
+            secure.borrow_fd(),
+            true,
+            stream.patience,
+        )?
+    }
+}
+
+/// Sends the bytes that a channel keeps, as far as the socket takes them.
+priv fn push_out(move channel: Channel) -> (Channel, tls.io.Flush)
+    needs { std.sys.Net, tls.Tls } {
+    match move channel {
+        .Secure { secure } => {
+            let flushed = secure.flush()
+            (Channel.Secure { secure: move secure }, flushed)
+        }
+        .Plain { fd } => (Channel.Plain { fd: move fd }, .Done),
+        .Gone => (Channel.Gone, .Done),
+    }
 }
 
 /// Receives exactly `count` bytes.
@@ -123,7 +256,7 @@ pub fn Stream.write(stream: Stream, data: [u8]) needs { std.sys.Net }
 /// Returns:
 ///     The bytes; fails when the connection ends or stays silent before.
 pub fn Stream.read(mut stream: Stream, count: u64) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     while stream.inbox.len() - stream.at < count { stream.receive()? }
     let end = stream.at + count
     let out: Vec<u8> = Vec.with_capacity(count)
@@ -138,35 +271,80 @@ pub fn Stream.read(mut stream: Stream, count: u64) -> Vec<u8>
 
 /// Waits for input and appends it to the inbox.
 priv fn Stream.receive(mut stream: Stream)
-    needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let events: Vec<std.sys.PollEvent> = []
-    let ready = std.sys.Poll.wait(
-        mut stream.poller,
-        mut events,
-        .Some(stream.patience),
-    ) catch {
-        problem => {
-            // The caller waits again; reading now could block forever.
-            if problem.is_interrupted() { return }
-            fail Error.Closed
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    match stream.channel {
+        .Plain { fd } => {
+            let ready = wait_for(
+                mut stream.poller,
+                fd.borrow(),
+                false,
+                stream.patience,
+            )?
+            if !ready { return }
+            let received = try std.sys.Net.recv_upto(
+                fd,
+                mut stream.inbox,
+                CHUNK,
+            )
+            let got = (move received).ok() ?? fail Error.Closed
+            if got == 0 { fail Error.Closed }
         }
+        .Secure { .. } => {
+            // Decrypted bytes may be waiting, which the poller cannot see.
+            if stream.decrypt()? { return }
+            let .Secure { secure } = stream.channel else {
+                fail Error.Closed
+            }
+            let _ = wait_for(
+                mut stream.poller,
+                secure.borrow_fd(),
+                secure.wants_write(),
+                stream.patience,
+            )?
+        }
+        .Gone => fail Error.Closed,
     }
-    if ready == 0 { fail Error.Timeout }
-    let received = try std.sys.Net.recv_upto(
-        stream.fd,
-        mut stream.inbox,
-        CHUNK,
-    )
-    let got = (move received).ok() ?? fail Error.Closed
-    if got == 0 { fail Error.Closed }
+}
+
+/// Decrypts what has arrived, without waiting.
+///
+/// Returns:
+///     Whether the inbox has more bytes now.
+priv fn Stream.decrypt(mut stream: Stream) -> bool
+    needs { std.sys.Net, tls.Tls } fails { Error } {
+    let taken = std.mem.replace(mut stream.channel, .Gone)
+    let (channel, flow) = take_in(move taken, mut stream.inbox)
+    put_back(mut stream, move channel)
+    match flow {
+        .Moved { .. } => true,
+        .Blocked => false,
+        .Ended | .Failed { .. } => fail Error.Closed,
+    }
+}
+
+/// Appends the decrypted bytes that a channel has to `inbox`.
+priv fn take_in(move channel: Channel, mut inbox: std.bytes.Bytes)
+    -> (Channel, tls.io.Flow) needs { std.sys.Net, tls.Tls } {
+    match move channel {
+        .Secure { secure } => {
+            let (next, flow) = secure.read(mut inbox)
+            (Channel.Secure { secure: move next }, move flow)
+        }
+        .Plain { fd } => (Channel.Plain { fd: move fd }, .Blocked),
+        .Gone => (Channel.Gone, .Ended),
+    }
 }
 
 /// Returns whether an idle connection still works.
 ///
-/// A server sends nothing on its own, so any input means that it closed the
-/// connection.
-pub fn Stream.is_idle(mut stream: Stream) -> bool needs { std.sys.Poll } {
+/// A server sends no data on its own, so any means that it closed the
+/// connection. TLS may have sent messages of its own, which do not count.
+pub fn Stream.is_idle(mut stream: Stream) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if stream.inbox.len() > stream.at { return false }
+    if stream.channel is .Secure { .. } {
+        return (try stream.decrypt()) is .Ok(false)
+    }
     let events: Vec<std.sys.PollEvent> = []
     let ready = try std.sys.Poll.wait(
         mut stream.poller,

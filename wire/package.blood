@@ -2,5 +2,9 @@
 Package {
     name: "ferro.wire"
     version: "0.1.0"
-    caps: [.Clock, .Net]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    caps: [.Clock, .Fs, .Net, .Random]
 }

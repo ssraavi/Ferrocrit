@@ -42,14 +42,16 @@ priv const POST: u32 = 2
 priv const EVENTS: u32 = 3
 priv const SOCKET: u32 = 4
 priv const UPLOAD: u32 = 5
+priv const LOGOUT: u32 = 6
 
-/// Cookie settings. Read the secret from the environment in a real
-/// application.
-priv fn sessions() -> ferro.core.SessionConfig {
-    ferro.core.SessionConfig {
-        secret: "example-secret-that-is-not-a-secret",
-        secure: false,
-    }
+/// Cookie settings. Keep `secure` on in a real application.
+priv fn sessions() -> ferro.core.StoredSessionConfig {
+    ferro.core.StoredSessionConfig { secure: false }
+}
+
+/// Where large uploads go.
+priv fn uploads() -> ferro.core.UploadConfig {
+    ferro.core.UploadConfig { folder: "build/uploads", max_size: 268_435_456 }
 }
 
 /// The application.
@@ -59,6 +61,8 @@ pub layer Chat: ferro.core.App
         ferro.core.Topics,
         ferro.orm.Backend,
         std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
         std.sys.Stdio,
     } {
     fn info() -> ferro.openapi.Info {
@@ -71,6 +75,7 @@ pub layer Chat: ferro.core.App
             .form<Login>()
             .returns_text(200)
             .fallible()
+            .blocking()
         api.add(move login)
         let history = api.route(.Get, "/rooms/{room}", "history")
             .path<str>("room")
@@ -99,6 +104,12 @@ pub layer Chat: ferro.core.App
             .returns_json<Vec<Uploaded>>(200)
             .fallible()
         api.add(move upload)
+        let logout = api.route(.Post, "/logout", "logout")
+            .returns_text(200)
+            .fallible()
+            .blocking()
+        api.add(move logout)
+        ferro.core.add_upload_routes(mut api, uploads())
     }
 
     fn handle(mut req: http.Request, route: u32) -> http.Response
@@ -115,15 +126,18 @@ pub layer Chat: ferro.core.App
                 let room = ferro.core.path<str>(req, 0)?
                 ferro.core.accept_socket(req, room, [])?
             }
-            _ => upload(req)?
+            UPLOAD => upload(req)?
+            LOGOUT => logout(req)?
+            // The remaining routes are those of large uploads.
+            _ => upload_part(req)?
         }
     }
 
     fn on_start() fails { ferro.core.ApiError } {
-        let table = ferro.orm.create_table<Message>(.Sqlite)
-        ferro.orm.Backend.script(table) catch {
-            _ => fail ferro.core.ApiError.internal(),
-        }
+        ferro.orm.create_tables([
+            ferro.orm.table_def<Message>(),
+            ferro.orm.table_def<ferro.core.StoredSession>(),
+        ]) catch { _ => fail ferro.core.ApiError.internal() }
     }
 
     fn on_stop() { std.sys.Stdio.eprintln("Stopped") }
@@ -156,13 +170,20 @@ pub layer Chat: ferro.core.App
 }
 
 /// Starts a session.
-priv fn login(req: http.Request) -> http.Response needs { std.sys.Clock }
+priv fn login(req: http.Request) -> http.Response
+    needs { ferro.orm.Backend, std.sys.Clock, std.sys.Random }
     fails { ferro.core.ApiError } {
     let form = ferro.core.form<Login>(req)?
     let session = ferro.core.Session.new()
     session.set("name", form.name)
     let answer = ferro.core.text(200, "Hello, ${form.name}!")
-    ferro.core.save_session(move answer, session, sessions())?
+    ferro.core.start_session(move answer, form.name, session, sessions())?
+}
+
+/// Ends the session, also for copies of its cookie.
+priv fn logout(req: http.Request) -> http.Response
+    needs { ferro.orm.Backend } fails { ferro.core.ApiError } {
+    ferro.core.end_session(ferro.core.text(200, "Bye!"), req, sessions())?
 }
 
 /// Lists the messages of a room.
@@ -175,6 +196,15 @@ priv fn history(req: http.Request) -> http.Response
     ferro.core.reply(200, ferro.core.paginate(messages, query)?)
 }
 
+/// Returns the name of who is logged in.
+priv fn author_of(req: http.Request) -> str
+    needs { ferro.orm.Backend, std.sys.Clock }
+    fails { ferro.core.ApiError } {
+    let refusal = ferro.core.ApiError.unauthorized("Session", "Log in first.")
+    let login = ferro.core.find_session(req, sessions())? ?? fail refusal
+    login.session().get("name") ?? fail refusal
+}
+
 /// Stores a message, tells the room and queues a job.
 priv fn post(req: http.Request) -> http.Response
     needs {
@@ -185,9 +215,7 @@ priv fn post(req: http.Request) -> http.Response
     }
     fails { ferro.core.ApiError } {
     let room = ferro.core.path<str>(req, 0)?
-    let session = ferro.core.load_session(req, sessions())?
-    let refusal = ferro.core.ApiError.unauthorized("Session", "Log in first.")
-    let author = session.get("name") ?? fail refusal
+    let author = author_of(req)?
     let body = ferro.core.json_body<NewMessage>(req)?
     let draft = Message { room: room.clone(), author, text: body.text }
     let stored = ferro.orm.objects<Message>().create(draft) catch {
@@ -213,6 +241,24 @@ priv fn upload(req: http.Request) -> http.Response
     ferro.core.reply(200, list)
 }
 
+/// Takes a part of a large upload, and only reports the complete file.
+priv fn upload_part(req: http.Request) -> http.Response
+    needs {
+        ferro.orm.Backend,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+        std.sys.Stdio,
+    }
+    fails { ferro.core.ApiError } {
+    let _ = author_of(req)?
+    let step = ferro.core.receive_upload(req, uploads())?
+    if step.finished is .Some(file) {
+        std.sys.Stdio.eprintln("Received ${file.size} bytes: ${file.path}")
+    }
+    step.response
+}
+
 /// Serves with the command line `PORT PUBLIC [http2] [CHAIN KEY]`.
 priv fn run(port: u16, args: Vec<str>)
     needs {
@@ -227,6 +273,7 @@ priv fn run(port: u16, args: Vec<str>)
         std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
+        tls.Tls,
     }
     fails { ferro.core.ServeError } {
     let certificate: Option<ferro.core.Certificate> = .None
@@ -246,7 +293,12 @@ priv fn run(port: u16, args: Vec<str>)
 
 /// Runs the chat; see [[run]] for the arguments.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+    } {
         let args = std.os.args()
         if args.len() < 2 {
             std.sys.Stdio.eprintln(

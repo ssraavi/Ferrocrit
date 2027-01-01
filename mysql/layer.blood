@@ -4,6 +4,8 @@ namespace ferro.mysql
 /// The connections of one server.
 priv struct Store {
     priv config: Config,
+    /// Encrypts new connections; `.None` leaves them plain.
+    priv client: Option<tls.Client>,
     priv pool: ferro.wire.Pool<Connection>,
     /// Connections in a transaction, with its number.
     priv held: std.sync.Mutex<Vec<Held>>,
@@ -18,10 +20,18 @@ priv linear struct Held {
 
 /// A MySQL 8 server.
 ///
-/// The connection is not encrypted. Use it on a network you trust, such as
-/// one machine or a private one.
+/// Connections are only encrypted when [[Config.security]] asks for it; with
+/// `.Plain`, `tls.Disabled` is enough for `tls.Tls`.
 pub layer Open(config: Config): ferro.orm.Backend
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs {
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        tls.Tls,
+    }
     fails { sql.Error } {
     let store: Store = open_store(config)?
     defer close_store(move store)
@@ -72,9 +82,31 @@ pub layer Open(config: Config): ferro.orm.Backend
 
 /// Logs in once, so that wrong settings are found at startup.
 priv fn open_store(config: Config) -> Store
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs {
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        tls.Tls,
+    }
     fails { sql.Error } {
-    let first = open_connection(config)?
+    let name = if config.server_name.is_empty() {
+        config.host.clone()
+    } else {
+        config.server_name.clone()
+    }
+    let client = ferro.wire.open_client(config.security, name) catch {
+        problem => fail wire_error(problem),
+    }
+    let first = match move (try open_connection(config, client)) {
+        .Ok(connection) => connection,
+        .Err(problem) => {
+            ferro.wire.close_client(move client)
+            fail problem
+        }
+    }
     let pool = ferro.wire.Pool.new<Connection>(
         config.max_connections,
         config.timeout_ms,
@@ -82,6 +114,7 @@ priv fn open_store(config: Config) -> Store
     pool.keep(move first)
     Store {
         config: config.clone(),
+        client: move client,
         pool,
         held: std.sync.Mutex.new(Vec.new_linear<Held>()),
         last_tx: std.sync.Atomic.new(0u64),
@@ -90,8 +123,9 @@ priv fn open_store(config: Config) -> Store
 
 /// Closes every connection; the server undoes open transactions.
 priv fn close_store(move store: Store)
-    needs { std.sys.Net, std.sys.Poll } {
-    let Store { pool, held, .. } = move store
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Store { client, pool, held, .. } = move store
+    ferro.wire.close_client(move client)
     for lease in move std.sync.Mutex.into_inner(move held) {
         let Held { connection, .. } = move lease
         close_connection(move connection)
@@ -101,7 +135,14 @@ priv fn close_store(move store: Store)
 
 /// Takes a connection that works out of the pool, or opens one.
 priv fn borrow_connection(store: Store) -> Connection
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs {
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        tls.Tls,
+    }
     fails { sql.Error } {
     let idle = store.pool.enter() catch { _ => fail sql.Error.Timeout }
     match move idle {
@@ -112,14 +153,14 @@ priv fn borrow_connection(store: Store) -> Connection
         }
         .None => {}
     }
-    let opened = try open_connection(store.config)
+    let opened = try open_connection(store.config, store.client)
     if opened is .Err(_) { store.pool.leave() }
     opened?
 }
 
 /// Returns a connection to the pool, or closes a broken one.
 priv fn give_back(store: Store, move connection: Connection)
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if connection.broken {
         close_connection(move connection)
     } else {
@@ -130,7 +171,14 @@ priv fn give_back(store: Store, move connection: Connection)
 
 /// Runs a statement on its own.
 priv fn run_pooled(store: Store, text: str, params: [sql.Val]) -> Outcome
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs {
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        tls.Tls,
+    }
     fails { sql.Error } {
     let connection = borrow_connection(store)?
     let result = try run(mut connection, text, params)
@@ -140,7 +188,14 @@ priv fn run_pooled(store: Store, text: str, params: [sql.Val]) -> Outcome
 
 /// Starts a transaction on a connection of its own.
 priv fn begin_tx(store: Store) -> u64
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs {
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        tls.Tls,
+    }
     fails { sql.Error } {
     let connection = borrow_connection(store)?
     let started = try run(mut connection, "START TRANSACTION", [])
@@ -175,7 +230,12 @@ priv fn take_held(store: Store, tx: u64) -> Held fails { sql.Error } {
 
 /// Runs a statement in a transaction.
 priv fn run_held(store: Store, tx: u64, text: str, params: [sql.Val])
-    -> Outcome needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    -> Outcome
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        tls.Tls,
+    } fails { sql.Error } {
     let lease = take_held(store, tx)?
     let result = try run(mut lease.connection, text, params)
     store.held.with { mut held => held.push_linear(move lease) }
@@ -184,7 +244,7 @@ priv fn run_held(store: Store, tx: u64, text: str, params: [sql.Val])
 
 /// Ends a transaction. A failed commit leaves it open, to be rolled back.
 priv fn end_tx(store: Store, tx: u64, verb: str)
-    needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { sql.Error } {
     let lease = take_held(store, tx)?
     let result = try run(mut lease.connection, verb, [])
     if result is .Err(problem) && verb == "COMMIT" {

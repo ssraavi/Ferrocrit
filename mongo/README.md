@@ -4,7 +4,10 @@ Runs `ferro.orm` querysets on MongoDB. The model's table is the collection, and
 its primary key is `_id`.
 
 ```blood
-let config = ferro.mongo.Config { database: "shop" }
+let config = ferro.mongo.Config {
+    database: "shop"
+    security: .System
+}
 provide { ferro.mongo.Open(config) } {
     let adults = ferro.orm.objects<User>()
         .filter(ferro.orm.col("age").ge(18i64))
@@ -12,8 +15,8 @@ provide { ferro.mongo.Open(config) } {
 }
 ```
 
-> The connection is **not encrypted**. Use it on one machine or a private
-> network only.
+> Without `security` the connection is **not encrypted**. Use that on one
+> machine or a private network only.
 
 | Function | Effect |
 |---|---|
@@ -26,5 +29,5 @@ transactions are refused with an error. For `auto` keys, the collection
 `ferro_counters` holds the last number. `Server.command` runs any other command.
 
 `user` and `password` log in with SCRAM-SHA-256. The settings `host`, `port`,
-`max_connections` and `timeout_ms` work as in
+`max_connections`, `timeout_ms`, `security` and `server_name` work as in
 [`ferro.mysql`](../mysql/README.md).

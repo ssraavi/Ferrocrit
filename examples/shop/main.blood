@@ -160,7 +160,7 @@ priv fn migrations() -> Vec<ferro.orm.Migration> {
 
 /// Runs the command line; see `help`.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
         try {
             let server = ferro.config.load<ferro.config.ServerSettings>(
                 ferro.config.Sources { env: ferro.config.server_env() },

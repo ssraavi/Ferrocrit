@@ -68,11 +68,15 @@ priv fn take_over(desk: Desk, slot: u32, move conn: http.DetachedConn)
     -> Option<http.DetachedConn> {
     let socket = desk.accepted.with { mut map => map.remove(slot) }
         ?? return .Some(move conn)
-    let (fd, input) = conn.into_fd()
-    let arrival = Arrival { fd: move fd, input, socket }
-    desk.arrivals.with { mut list => list.push_linear(move arrival) }
-    desk.waker.wake()
-    .None
+    match move conn.into_fd() {
+        .Ok((fd, input)) => {
+            let arrival = Arrival { fd: move fd, input, socket }
+            desk.arrivals.with { mut list => list.push_linear(move arrival) }
+            desk.waker.wake()
+            .None
+        }
+        .Err(other) => .Some(move other),
+    }
 }
 
 /// Makes [[run_live]] end.

@@ -46,12 +46,17 @@ priv fn check_crud() needs { ferro.orm.Backend }
 }
 
 test "rows survive a round trip in memory" {
-    provide { std.sys.Clock.Live, Memory } { check_crud()? }
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        Memory,
+    } { check_crud()? }
 }
 
 test "both backends behave the same" {
     provide {
         std.sys.Clock.Live,
+        std.sys.Random.Live,
         sql.sqlite.Memory,
         ferro.orm.OverSql,
     } { check_crud()? }
@@ -70,7 +75,11 @@ test "a file database reads its own writes and persists them" {
 }
 
 test "a violated constraint leaves the connection usable" {
-    provide { std.sys.Clock.Live, Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        Memory,
+    } {
         setup()?
         let _ = add("same")?
         let duplicate = try add("same")
@@ -81,7 +90,11 @@ test "a violated constraint leaves the connection usable" {
 }
 
 test "invalid sql and wrong parameter counts fail" {
-    provide { std.sys.Clock.Live, Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        Memory,
+    } {
         setup()?
         let bad = try ferro.orm.Backend.fetch(.Read, "SELEC 1", [])
         assert bad is .Err(.Syntax { .. })
@@ -93,7 +106,11 @@ test "invalid sql and wrong parameter counts fail" {
 }
 
 test "more statements than the cache holds" {
-    provide { std.sys.Clock.Live, Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        Memory,
+    } {
         setup()?
         let _ = add("a")?
         for round in 0..2 {
@@ -106,7 +123,11 @@ test "more statements than the cache holds" {
 }
 
 test "cached statements follow a schema change" {
-    provide { std.sys.Clock.Live, Memory } {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        Memory,
+    } {
         setup()?
         let _ = add("a")?
         assert ferro.orm.objects<Note>().count()? == 1

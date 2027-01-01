@@ -5,7 +5,7 @@ Package {
     deps: [
         Dep {
             name: "ferro.core"
-            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep { name: "ferro.openapi", caps: [] }
         Dep { name: "ferro.orm", caps: [.Clock] }
@@ -15,6 +15,7 @@ Package {
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     caps: [
         .Clock,

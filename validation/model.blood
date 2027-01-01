@@ -153,7 +153,8 @@ pub fn check_pattern(
 ) {
     let .Some((value, key)) = sent_member(input, spec) else { return }
     let .Str { value: raw } = value else { return }
-    let text = transform_text(raw, ctx.config())
+    let sent = raw.clone()
+    let text = transform_text(sent, ctx.config())
     if patterns[index] is .Some(matcher) && regex.is_match(matcher, text) {
         return
     }

@@ -20,6 +20,8 @@ pub enum ServeError {
     Routes(http.RouteConflict),
     /// The certificate or its key cannot be used.
     Certificate(tls.ServerConfigError),
+    /// The provided `tls.Tls` layer cannot serve; `tls.Disabled` never can.
+    Tls,
     /// [[App.on_start]] failed.
     Start(ApiError),
 }
@@ -32,6 +34,7 @@ pub fn ServeError.describe(error: ServeError) -> str {
         .Certificate(problem) => {
             "The certificate is not usable: ${std.text.show(problem)}"
         }
+        .Tls => "The provided TLS layer cannot serve",
         .Start(problem) => "The start failed: ${problem.detail}",
     }
 }
@@ -103,7 +106,7 @@ pub fn serve(config: ServeConfig)
         std.tasks.Tasks,
     }
     fails { ServeError } {
-    provide { Jobs.None, Topics.None } {
+    provide { Jobs.None, Topics.None, tls.Disabled } {
         run_server(plain_setup(config, .None))?
     }
 }
@@ -130,6 +133,7 @@ pub fn serve_live(config: ServeConfig, extras: LiveConfig)
         std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
+        tls.Tls,
     }
     fails { ServeError } {
     run_server(Setup {
@@ -163,6 +167,7 @@ pub fn serve_tls(config: ServeConfig, certificate: Certificate)
         std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
+        tls.Tls,
     }
     fails { ServeError } {
     provide { Jobs.None, Topics.None } {
@@ -183,6 +188,7 @@ priv fn run_server(plan: Setup)
         std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
+        tls.Tls,
     }
     fails { ServeError } {
     let setup = plan.clone()
@@ -190,7 +196,9 @@ priv fn run_server(plan: Setup)
     if setup.workers == 0 { setup.workers = std.tasks.Tasks.width() }
     if setup.certificate is .Some(certificate) {
         // A bad certificate is reported before anything starts.
-        open_certificate(certificate, ["http/1.1"])?.close()
+        tls.Tls.close_server(
+            open_certificate(certificate, ["http/1.1"])?,
+        )
     }
     // Opened before any thread starts: threads inherit the blocked signals,
     // and a signal reaching one that has not blocked it ends the process.
@@ -231,6 +239,7 @@ priv fn run_group(
         std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
+        tls.Tls,
     }
     fails { ServeError } {
     if remaining <= 1 {
@@ -274,6 +283,7 @@ priv fn run_worker(
         std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
+        tls.Tls,
     }
     fails { ServeError } {
     let end = provide {
@@ -311,6 +321,7 @@ priv fn run_with_sockets(
         std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
+        tls.Tls,
     }
     fails { ServeError } {
     let hub = http.SseHubConfig { max_topics: MAX_TOPICS }
@@ -366,6 +377,7 @@ priv fn run_with_pool(
         std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
+        tls.Tls,
     }
     fails { ServeError } {
     if setup.config.blocking_threads == 0 {
@@ -395,6 +407,7 @@ priv fn run_with_threads(
         std.sys.Random,
         std.sys.Signals,
         std.tasks.Tasks,
+        tls.Tls,
     }
     fails { ServeError } {
     let end = scope {
@@ -430,6 +443,7 @@ priv fn run_loop(
         std.sys.Poll,
         std.sys.Random,
         std.sys.Signals,
+        tls.Tls,
     }
     fails { ServeError } {
     if setup.certificate is .Some(certificate) {
@@ -458,7 +472,7 @@ priv fn run_encrypted(
     setup: Setup,
     signals: Option<view std.sys.SignalWatcher>,
     desk: Option<view Desk>,
-    move identity: tls.TlsServer,
+    move identity: tls.Server,
 )
     needs {
         http.App,
@@ -471,11 +485,12 @@ priv fn run_encrypted(
         std.sys.Poll,
         std.sys.Random,
         std.sys.Signals,
+        tls.Tls,
     }
     fails { ServeError } {
     match move (try http.BoundServer.bind(listen_on(setup))) {
         .Err(problem) => {
-            identity.close()
+            tls.Tls.close_server(move identity)
             fail ServeError.Io(problem)
         }
         .Ok((server, handle)) => {

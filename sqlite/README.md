@@ -1,7 +1,7 @@
 # ferro.sqlite
 
 Runs `ferro.orm` querysets on
-[`bsqlite`](https://github.com/anomalyco/blood/blob/v0.0.24/pkg/bsqlite/README.md),
+[`bsqlite`](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/bsqlite/README.md),
 the SQLite engine that Blood's authors wrote in Blood. It reads and writes
 ordinary SQLite 3 files.
 
@@ -13,8 +13,8 @@ provide { ferro.sqlite.Open("app.db", options) } {
 }
 ```
 
-In tests, `provide { std.sys.Clock.Live, ferro.sqlite.Memory }` gives each
-test its own empty database.
+In tests, `ferro.sqlite.Memory` gives each `provide` block its own empty
+database. Both layers need `std.sys.Clock` and `std.sys.Random`.
 
 ## Options
 

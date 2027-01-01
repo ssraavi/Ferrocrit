@@ -6,11 +6,11 @@ Package {
     deps: [
         Dep {
             name: "ferro.core"
-            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep { name: "ferro.openapi", caps: [] }
         Dep { name: "ferro.orm", caps: [.Clock] }
-        Dep { name: "ferro.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "ferro.sqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "ferro.validation", caps: [] }
         Dep {
             name: "http"

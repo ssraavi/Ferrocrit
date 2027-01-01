@@ -1,0 +1,106 @@
+namespace ferro.core
+
+/// Takes uploads of up to 10 bytes and answers 200 for a complete one.
+priv layer Inbox: App needs { std.sys.Fs, std.sys.Random } {
+    fn info() -> ferro.openapi.Info {
+        ferro.openapi.Info { title: "Inbox", version: "1.0.0" }
+    }
+
+    fn routes(mut api: Api) { add_upload_routes(mut api, inbox()) }
+
+    fn handle(mut req: http.Request, _route: u32) -> http.Response
+        fails { ApiError } {
+        let step = receive_upload(req, inbox())?
+        match step.finished {
+            .Some(file) => {
+                let name = file.metadata.get("filename") ?? ""
+                let data = std.sys.Fs.read_text(file.path) catch {
+                    _ => fail ApiError.internal(),
+                }
+                text(200, "$name ${file.size} $data")
+            }
+            .None => step.response,
+        }
+    }
+}
+
+priv fn inbox() -> UploadConfig {
+    UploadConfig { folder: "/inbox", max_size: 10 }
+}
+
+priv const TUS: str = "Tus-Resumable: 1.0.0\r\n"
+
+/// Starts an upload and returns its path.
+priv fn started(size: u64) -> str needs { http.App } {
+    let metadata = "filename w6kudHh0,private"
+    let headers = "${TUS}Upload-Length: $size\r\n"
+    headers.push("Upload-Metadata: $metadata\r\n")
+    let answer = http.call(.Post, "/uploads", headers)
+    assert answer.status == 201
+    answer.header("Location") ?? ""
+}
+
+/// Sends a part and returns the answer.
+priv fn sent(path: str, offset: u64, data: str) -> http.Response
+    needs { http.App } {
+    let headers = "${TUS}Content-Type: $PART_TYPE\r\n"
+    headers.push("Upload-Offset: $offset\r\n")
+    http.call(.Patch, path, headers, data)
+}
+
+/// Asks how much arrived.
+priv fn progress(path: str) -> str needs { http.App } {
+    http.call(.Head, path, TUS).header("Upload-Offset") ?? "none"
+}
+
+test "parts become one file" {
+    provide { std.sys.MemFs, std.sys.Random.Live, Inbox, Adapter } {
+        let path = started(10)
+        assert progress(path) == "0"
+        assert sent(path, 0, "01234").status == 204
+        assert progress(path) == "5"
+        // A repeated part, one that leaves a gap and one that is too long.
+        assert sent(path, 0, "01234").status == 409
+        assert sent(path, 6, "6789").status == 409
+        assert sent(path, 5, "567890").status == 413
+        let last = sent(path, 5, "56789")
+        assert last.status == 200
+        let told = std.bytes.to_str(last.body.as_bytes()) ?? ""
+        assert told == "é.txt 10 0123456789"
+        assert progress(path) == "10"
+        // Nothing completes the file a second time.
+        assert sent(path, 10, "").status == 204
+    }
+}
+
+test "uploads that break the rules are refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live, Inbox, Adapter } {
+        assert http.call(.Post, "/uploads").status == 412
+        let large = "${TUS}Upload-Length: 11\r\n"
+        assert http.call(.Post, "/uploads", large).status == 413
+        assert http.call(.Post, "/uploads", TUS).status == 400
+        let bad = "${TUS}Upload-Length: 1\r\nUpload-Metadata: a ?\r\n"
+        assert http.call(.Post, "/uploads", bad).status == 400
+        let path = started(10)
+        assert http.call(.Patch, path, TUS, "0").status == 415
+        for other in ["..", "%2e%2e%2finbox", "0", "${path[9..]}.json"] {
+            assert http.call(.Head, "/uploads/$other", TUS).status == 404
+        }
+    }
+}
+
+test "cancelled and old uploads are deleted" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        provide { Inbox, Adapter } {
+            let path = started(10)
+            assert http.call(.Delete, path, TUS).status == 204
+            assert progress(path) == "none"
+            assert sent(path, 0, "0").status == 404
+            let _ = started(10)
+        }
+        assert std.sys.Fs.list("/inbox")?.len() == 2
+        provide { std.sys.Clock.Live } {
+            assert delete_old_uploads(inbox(), 4_000_000_000)? == 0
+        }
+    }
+}

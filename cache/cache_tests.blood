@@ -1,0 +1,38 @@
+namespace ferro.cache
+
+test "models come back until they are removed" {
+    provide { std.sys.Host, Store.Memory(100) } {
+        let numbers: Vec<i64> = [1, 2, 3]
+        put("numbers", numbers, 0)
+        assert get<Vec<i64>>("numbers") == .Some(numbers)
+        assert get<str>("numbers") is .None
+        Store.remove("numbers")
+        assert get<Vec<i64>>("numbers") is .None
+    }
+}
+
+test "values expire" {
+    provide { std.sys.Host, Store.Memory(100) } {
+        Store.write("short", "1", 1)
+        Store.write("long", "2", 60_000)
+        Store.write("forever", "3", std.u64.MAX)
+        let end = std.sys.Clock.now() + 3_000_000
+        while std.sys.Clock.now() < end {}
+        assert Store.read("short") is .None
+        assert Store.read("long") == .Some("2")
+        assert Store.read("forever") == .Some("3")
+    }
+}
+
+test "the oldest values make room" {
+    provide { std.sys.Host, Store.Memory(16) } {
+        for i in 0..1000 { Store.write("$i", "x", 0) }
+        let kept: u64 = 0
+        for i in 0..1000 {
+            if Store.read("$i") is .Some(_) { kept += 1 }
+        }
+        assert kept > 0 && kept <= 16
+        Store.clear()
+        assert Store.read("999") is .None
+    }
+}

@@ -62,23 +62,75 @@ fast in long lists. Document them with `returns_json<Page<Todo>>(200)`.
 
 ## Sessions
 
+Sessions in the database end when the server says so:
+
+```blood
+let config = ferro.core.StoredSessionConfig {}
+let session = ferro.core.Session.new()
+session.set("theme", "dark")
+ferro.core.start_session(ferro.core.text(200, "Hi"), "42", session, config)?
+```
+
+| Function | Effect |
+|---|---|
+| `start_session(response, owner, session, config)` | Logs in with a new cookie |
+| `find_session(req, config)` | Returns the session of a request, if it has one |
+| `end_session(response, req, config)` | Logs out every copy of this cookie |
+| `end_sessions(owner)` | Logs out an owner on all devices |
+| `delete_expired_sessions()` | Removes old rows; run it as a job now and then |
+
+The cookie holds a random token and the table `ferro_sessions` only its digest,
+so a copy of the database opens no session. Create the table with a migration
+or with `create_tables([table_def<StoredSession>()])`.
+
+Without a database, keep the session in a signed cookie:
+
 ```blood
 let session = ferro.core.load_session(req, config)?
 session.set("user", "42")
 ferro.core.save_session(ferro.core.text(200, "Hi"), session, config)?
 ```
 
-A session lives in a signed cookie. Clients can read it but not change it. An
-empty session deletes the cookie. `SessionConfig.secret` needs at least 32
-bytes; keep it out of the source code.
+Clients can read such a session but not change it. An empty
+session deletes the cookie. `SessionConfig.secret` needs at least 32 bytes;
+keep it out of the source code.
 
 **Logging out only deletes the browser's cookie.** The server keeps no list of
-sessions, so a stolen copy works until it expires, after 14 days by default. To
-end sessions at once, store a number with each user, put it in the session,
-compare both on every request, and change the stored one at logout.
+signed sessions, so a stolen copy works until it expires, after 14 days by
+default.
 
 Cookies are `SameSite=Lax`, so other sites cannot send them with a `POST`.
 Never change data in a `GET` route.
+
+## Large uploads
+
+Files larger than a request body arrive in parts and go straight to disk, with
+the [tus](https://tus.io) protocol. Its clients continue where they stopped
+when a connection breaks.
+
+```blood
+let uploads = ferro.core.UploadConfig { folder: "data/uploads" }
+
+// In `routes`: adds four routes, in this order.
+ferro.core.add_upload_routes(mut api, uploads)
+
+// In `handle`, for each of the four, after checking who is asking:
+let step = ferro.core.receive_upload(req, uploads)?
+if step.finished is .Some(file) {
+    std.sys.Fs.rename(file.path, "data/videos/${file.id}")?
+}
+step.response
+```
+
+Set the client's chunk size to 2 MiB or less:
+
+```js
+new tus.Upload(file, { endpoint: "/uploads", chunkSize: 2 * 1024 * 1024 })
+```
+
+`max_size` is 1 GiB by default. Run `delete_old_uploads(uploads, max_age)` as a
+job to remove what clients abandoned. Never use the client's `filename` as a
+path. Whoever knows the address of an upload can continue or cancel it.
 
 ## Errors
 
@@ -203,7 +255,9 @@ requests are waiting or running, further ones are answered with 503.
 | `serve_live(config, extras)` | Either, with live connections and jobs |
 | `serve_http2(config, certificate)` | HTTP/2, with TLS or behind a proxy |
 
-`Certificate.load(chain, key)` reads PEM files. HTTP/2 uses one thread per
+`Certificate.load(chain, key)` reads PEM files. All but `serve` need
+`tls.Tls`: provide `tls.awslc.Sys` and `tls.awslc.Live`, or `tls.Disabled`
+when a proxy ends TLS. HTTP/2 uses one thread per
 connection; see its [limits](../docs/STATUS.md#limits).
 
 ## Testing
