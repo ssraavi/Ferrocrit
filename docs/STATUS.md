@@ -1,7 +1,7 @@
 # Status
 
 What works, what is missing and what to know before you use Ferrocrit 0.1.0.
-It targets Blood 0.0.24.
+It targets Blood 0.0.30.
 
 ## What works
 
@@ -20,18 +20,22 @@ It targets Blood 0.0.24.
 
 | Database | Tested with |
 |---|---|
-| SQLite | `bsqlite` of Blood 0.0.24 |
+| SQLite | `bsqlite` of Blood 0.0.30 |
 | PostgreSQL | PostgreSQL 16, through `sql.pg` |
 | MySQL | MySQL 8.0, with both password methods, and MariaDB 10.11 |
 | MongoDB | MongoDB 8.0, with and without a login, and FerretDB 1.24 |
+
+MySQL, MariaDB and MongoDB are checked with and without TLS, including that a
+wrong name and an unknown authority are refused.
 
 `tools/live.py` checks forms, middleware, WebSockets, event streams, TLS and
 HTTP/2 with real clients on Linux.
 
 ## Limits
 
-- **`ferro.mysql` and `ferro.mongo` do not encrypt** their connections. Use
-  them on one machine or a private network only.
+- **`ferro.mysql` and `ferro.mongo` encrypt only when told to;** see
+  `security` in [`ferro.mysql`](../mysql/README.md). Without it, use them on
+  one machine or a private network only. They send no client certificates.
 - **WebSockets need plain HTTP/1.1.** `pkg/http` cannot hand over an encrypted
   connection, so put a proxy in front that ends TLS. Event streams also work
   with `serve_live` over TLS.
@@ -39,8 +43,9 @@ HTTP/2 with real clients on Linux.
   requests of a connection one after another. It has no WebSockets or event
   streams. 64 idle clients can therefore keep others waiting for up to
   `idle_ms`, a minute by default. On the internet, let a proxy speak HTTP/2.
-- **Sessions cannot be ended by the server.** Logging out deletes the cookie,
-  but a copy works until it expires; see [`ferro.core`](../core/README.md).
+- **Sessions in signed cookies cannot be ended by the server.** Use
+  [stored sessions](../core/README.md#sessions) where a logout has to end
+  every copy.
 - **MySQL ignores case in `eq`** by default; see
   [`ferro.mysql`](../mysql/README.md).
 - **TLS is version 1.3 only.** Clients that know only TLS 1.2 are refused.
@@ -71,5 +76,5 @@ HTTP/2 with real clients on Linux.
 - **HTTP/1.0 connections close after each response,** even when the client
   asks to keep them open.
 - **SQLite is Blood's `bsqlite`,** not the C library. Read its
-  [limits](https://github.com/anomalyco/blood/blob/v0.0.24/pkg/bsqlite/README.md)
+  [limits](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/bsqlite/README.md)
   before trusting it with data.

@@ -44,7 +44,7 @@ error. The API is described at `/openapi.json`, `/docs` and `/redoc`.
 
 ## Try it
 
-You need Blood 0.0.24 and Clang 16 or newer.
+You need Blood 0.0.30 and Clang 16 or newer.
 [Install Blood](https://github.com/anomalyco/blood#get-started), then:
 
 ```sh
@@ -110,7 +110,14 @@ build/databases 'mysql://user:password@localhost/scratch'
 build/databases 'mongodb://localhost/scratch'
 ```
 
-It creates and drops tables, so give it a database of its own.
+It creates and drops tables, so give it a database of its own. With Docker,
+one command starts the supported servers and another checks all of them:
+
+```sh
+python3 tools/databases.py start
+python3 tools/databases.py check build/databases
+python3 tools/databases.py stop
+```
 
 [Tear models](tests/models/README.md) test a running server with generated
 requests.

@@ -87,6 +87,7 @@ Statements run on a `Backend` service with three implementations:
   commit. If one of them fails, the group is rolled back and each runs again on
   its own, so a failure affects only its own statement.
 - `ferro.mysql.Open` speaks the MySQL protocol, with prepared statements.
+  `ferro.wire` encrypts its connections and those of `ferro.mongo` when asked.
 - `ferro.orm.OverSql` runs on any `sql.Db` layer.
 
 `atomic` starts a transaction and passes its number. `InTx` sends every
