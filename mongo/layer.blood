@@ -13,15 +13,25 @@ pub service Server {
 /// The connections of one server.
 priv struct Store {
     priv config: Config,
+    /// Encrypts new connections; `.None` leaves them plain.
+    priv client: Option<tls.Client>,
     priv pool: ferro.wire.Pool<Connection>,
 }
 
 /// A MongoDB server, or the primary of a replica set.
 ///
-/// The connection is not encrypted. Use it on a network you trust, such as
-/// one machine or a private one.
+/// Connections are only encrypted when [[Config.security]] asks for it; with
+/// `.Plain`, `tls.Disabled` is enough for `tls.Tls`.
 pub layer Open(config: Config): Server
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs {
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        tls.Tls,
+    }
     fails { sql.Error } {
     let store: Store = open_store(config)?
     defer close_store(move store)
@@ -33,27 +43,57 @@ pub layer Open(config: Config): Server
 
 /// Logs in once, so that wrong settings are found at startup.
 priv fn open_store(config: Config) -> Store
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs {
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        tls.Tls,
+    }
     fails { sql.Error } {
-    let first = open_connection(config)?
+    let name = if config.server_name.is_empty() {
+        config.host.clone()
+    } else {
+        config.server_name.clone()
+    }
+    let client = ferro.wire.open_client(config.security, name) catch {
+        problem => fail wire_error(problem),
+    }
+    let first = match move (try open_connection(config, client)) {
+        .Ok(connection) => connection,
+        .Err(problem) => {
+            ferro.wire.close_client(move client)
+            fail problem
+        }
+    }
     let pool = ferro.wire.Pool.new<Connection>(
         config.max_connections,
         config.timeout_ms,
     )
     pool.keep(move first)
-    Store { config: config.clone(), pool }
+    Store { config: config.clone(), client: move client, pool }
 }
 
 /// Closes every connection.
 priv fn close_store(move store: Store)
-    needs { std.sys.Net, std.sys.Poll } {
-    let Store { pool, .. } = move store
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Store { client, pool, .. } = move store
+    ferro.wire.close_client(move client)
     for idle in move pool.into_idle() { close_connection(move idle) }
 }
 
 /// Runs a command on an idle connection, or on a new one.
 priv fn run_pooled(store: Store, members: Vec<(str, Bson)>) -> Bson
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs {
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        tls.Tls,
+    }
     fails { sql.Error } {
     let idle = store.pool.enter() catch { _ => fail sql.Error.Timeout }
     defer store.pool.leave()
@@ -70,7 +110,7 @@ priv fn run_pooled(store: Store, members: Vec<(str, Bson)>) -> Bson
     }
     let connection = match move usable {
         .Some(connection) => connection,
-        .None => open_connection(store.config)?,
+        .None => open_connection(store.config, store.client)?,
     }
     let result = try run(
         mut connection,

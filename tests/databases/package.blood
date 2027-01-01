@@ -4,10 +4,21 @@ Package {
     version: "0.1.0"
     entry: "tests.databases.main"
     deps: [
-        Dep { name: "ferro.mongo", caps: [.Clock, .Net, .Random] }
+        Dep {
+            name: "ferro.core"
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "ferro.mongo", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "ferro.mysql", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "ferro.openapi", caps: [] }
         Dep { name: "ferro.orm", caps: [.Clock] }
         Dep { name: "ferro.sqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "ferro.wire", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep {
@@ -30,5 +41,14 @@ Package {
             caps: [.Fs, .Random]
         }
     ]
-    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    caps: [
+        .Clock,
+        .Env,
+        .Fs,
+        .Net,
+        .Process,
+        .Random,
+        .Scheduler,
+        .Stdio,
+    ]
 }

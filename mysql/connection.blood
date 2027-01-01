@@ -17,7 +17,14 @@ pub struct Config {
     /// `caching_sha2_password` needs that once after the server starts.
     /// Whoever controls the network could send another key and read the
     /// password, so turn it on only where you trust the network.
+    ///
+    /// Encrypted connections send the password inside TLS and never ask.
     pub allow_key_retrieval: bool = false,
+    /// How connections are protected. `.Plain` sends everything readable, so
+    /// keep it to one machine or a network you trust.
+    pub security: ferro.wire.Security = .Plain,
+    /// Name that the server's certificate has to carry; empty for `host`.
+    pub server_name: str = "",
 }
 
 /// Prepared statements kept per connection.
@@ -29,6 +36,9 @@ priv const MAX_PACKET: u64 = 0xFF_FFFF
 /// Capabilities: long passwords, matched instead of changed rows, a
 /// database at login, protocol 4.1, transactions, secure login, plugins.
 priv const CAPABILITIES: u32 = 0x0008_A20B
+
+/// The capability to switch to TLS during the login.
+priv const ENCRYPTS: u32 = 0x0800
 
 /// `utf8mb4_general_ci`
 priv const CHARSET: u8 = 45
@@ -46,6 +56,8 @@ priv struct Prepared {
 /// An open, logged-in connection.
 priv linear struct Connection {
     priv stream: ferro.wire.Stream,
+    /// Whether TLS protects the stream.
+    priv encrypted: bool,
     /// Number of the next packet of the current exchange.
     priv sequence: u8,
     priv texts: Vec<str>,
@@ -89,6 +101,7 @@ priv fn wire_error(problem: ferro.wire.Error) -> sql.Error {
         .Closed => .Connection,
         .Timeout => .Timeout,
         .Malformed => .Decode,
+        .Untrusted => .Connection,
     }
 }
 
@@ -108,7 +121,7 @@ priv fn server_error(code: u64) -> sql.Error {
 
 /// Sends one message, split into packets.
 priv fn Connection.send(mut connection: Connection, message: [u8])
-    needs { std.sys.Net } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { sql.Error } {
     let from: u64 = 0
     loop {
         let size = std.num.min(message.len() - from, MAX_PACKET)
@@ -130,7 +143,7 @@ priv fn Connection.send(mut connection: Connection, message: [u8])
 
 /// Receives one message, joined from its packets.
 priv fn Connection.receive(mut connection: Connection) -> ferro.wire.Reader
-    needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { sql.Error } {
     try {
         let message: Vec<u8> = []
         loop {
@@ -196,8 +209,20 @@ priv fn push_length(mut out: std.bytes.Bytes, value: u64) {
 }
 
 /// Opens a connection and logs in.
-priv fn open_connection(config: Config) -> Connection
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+///
+/// Args:
+///     config: Where the server is and who logs in.
+///     client: Encrypts the connection when it is set.
+priv fn open_connection(config: Config, client: Option<tls.Client>)
+    -> Connection
+    needs {
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        tls.Tls,
+    }
     fails { sql.Error } {
     let stream = ferro.wire.connect(
         config.host,
@@ -206,13 +231,14 @@ priv fn open_connection(config: Config) -> Connection
     ) catch { problem => fail wire_error(problem) }
     let connection = Connection {
         stream: move stream,
+        encrypted: false,
         sequence: 0,
         texts: [],
         prepared: [],
         oldest: 0,
         broken: false,
     }
-    let ready = try log_in(mut connection, config)
+    let ready = try log_in(mut connection, config, client)
     if ready is .Err(problem) {
         close_connection(move connection)
         fail problem
@@ -222,7 +248,7 @@ priv fn open_connection(config: Config) -> Connection
 
 /// Closes a connection.
 priv fn close_connection(move connection: Connection)
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if !connection.broken {
         connection.sequence = 0
         let _ = (try connection.send([0x01])).ok()
@@ -231,9 +257,13 @@ priv fn close_connection(move connection: Connection)
     stream.close()
 }
 
-/// Reads the greeting and proves the password.
-priv fn log_in(mut connection: Connection, config: Config)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+/// Reads the greeting, encrypts the connection and proves the password.
+priv fn log_in(
+    mut connection: Connection,
+    config: Config,
+    client: Option<tls.Client>,
+)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls }
     fails { sql.Error } {
     let hello = connection.receive()?
     check_error(mut hello)?
@@ -241,21 +271,36 @@ priv fn log_in(mut connection: Connection, config: Config)
     let _version = decode(try hello.until_zero())?
     decode(try hello.skip(4))?
     let nonce = decode(try hello.bytes(8))?
-    // Filler, capabilities, character set, status, capabilities, length and
-    // ten reserved bytes.
-    decode(try hello.skip(1 + 2 + 1 + 2 + 2 + 1 + 10))?
+    decode(try hello.skip(1))?
+    let offered = decode(try hello.unsigned(2))?.to_u32()
+    // Character set, status, more capabilities, length and ten reserved
+    // bytes.
+    decode(try hello.skip(1 + 2 + 2 + 1 + 10))?
     nonce.append_move(decode(try hello.bytes(12))?)
     decode(try hello.skip(1))?
     let plugin = name_of(decode(try hello.until_zero())?)
     // A server may start with a scheme that this user does not have. Any
     // known one will do, since it asks again then.
     if plugin != "mysql_native_password" { plugin = "caching_sha2_password" }
+    if client is .Some(trusted) {
+        // Going on without TLS would let an attacker switch it off.
+        if offered & ENCRYPTS == 0 { fail sql.Error.Connection }
+        connection.send(start_reply(CAPABILITIES | ENCRYPTS).view_of())?
+        connection.stream.encrypt(trusted) catch {
+            problem => {
+                connection.broken = true
+                fail wire_error(problem)
+            }
+        }
+        connection.encrypted = true
+    }
     let proof = answer_challenge(plugin, config.password, nonce.view_of())?
-    let reply = std.bytes.Bytes.new()
-    reply.push_u32_le(CAPABILITIES)
-    reply.push_u32_le(MAX_PACKET.to_u32())
-    reply.push_byte(CHARSET)
-    for _ in 0..23 { reply.push_byte(0) }
+    let wanted = if connection.encrypted {
+        CAPABILITIES | ENCRYPTS
+    } else {
+        CAPABILITIES
+    }
+    let reply = start_reply(wanted)
     push_name(mut reply, config.user)?
     reply.push_byte(proof.len().to_u8())
     reply.push_bytes(proof.view_of())
@@ -263,6 +308,16 @@ priv fn log_in(mut connection: Connection, config: Config)
     push_name(mut reply, plugin)?
     connection.send(reply.view_of())?
     finish_login(mut connection, config, nonce)?
+}
+
+/// Starts the answer to a greeting; alone, it asks for TLS.
+priv fn start_reply(capabilities: u32) -> std.bytes.Bytes {
+    let reply = std.bytes.Bytes.new()
+    reply.push_u32_le(capabilities)
+    reply.push_u32_le(MAX_PACKET.to_u32())
+    reply.push_byte(CHARSET)
+    for _ in 0..23 { reply.push_byte(0) }
+    reply
 }
 
 /// Appends text and a zero byte.
@@ -282,7 +337,13 @@ priv fn finish_login(
     mut connection: Connection,
     config: Config,
     move nonce: Vec<u8>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { sql.Error } {
+)
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        tls.Tls,
+    } fails { sql.Error } {
     loop {
         let message = connection.receive()?
         check_error(mut message)?
@@ -309,12 +370,23 @@ priv fn finish_login(
     }
 }
 
-/// Sends the password, encrypted with the server's public key.
+/// Sends the password, protected by TLS or the server's public key.
 priv fn send_password(
     mut connection: Connection,
     config: Config,
     nonce: Vec<u8>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { sql.Error } {
+)
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        tls.Tls,
+    } fails { sql.Error } {
+    if connection.encrypted {
+        let secret = std.bytes.Bytes.new()
+        push_name(mut secret, config.password)?
+        return connection.send(secret.view_of())?
+    }
     if !config.allow_key_retrieval { fail sql.Error.Connection }
     connection.send([0x02])?
     let answer = connection.receive()?
@@ -337,7 +409,7 @@ priv fn send_password(
 
 /// Sends a command that starts a new exchange.
 priv fn Connection.command(mut connection: Connection, code: u8, body: [u8])
-    needs { std.sys.Net } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { sql.Error } {
     connection.sequence = 0
     let message = std.bytes.Bytes.with_capacity(body.len() + 1)
     message.push_byte(code)
@@ -380,7 +452,12 @@ priv fn returns_rows(text: str) -> bool {
 /// Returns:
 ///     Its rows, or how many rows it changed.
 priv fn run(mut connection: Connection, text: str, params: [sql.Val])
-    -> Outcome needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    -> Outcome
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        tls.Tls,
+    } fails { sql.Error } {
     if params.len() == 0 && !returns_rows(text) {
         // The server cannot prepare statements such as `BEGIN`.
         connection.command(0x03, text)?
@@ -399,7 +476,7 @@ priv fn run(mut connection: Connection, text: str, params: [sql.Val])
 
 /// Finds a prepared statement or prepares it.
 priv fn prepare(mut connection: Connection, text: str) -> Prepared
-    needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { sql.Error } {
     for i in 0..connection.texts.len() {
         if connection.texts[i] == text { return connection.prepared[i] }
     }
@@ -482,7 +559,7 @@ priv fn push_params(mut out: std.bytes.Bytes, params: [sql.Val])
 ///     connection: Where the statement ran.
 ///     binary: Whether rows come in the binary form of prepared statements.
 priv fn read_outcome(mut connection: Connection, binary: bool) -> Outcome
-    needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { sql.Error } {
     let head = connection.receive()?
     check_error(mut head)?
     if decode(try head.peek())? == 0x00 {

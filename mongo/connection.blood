@@ -15,6 +15,11 @@ pub struct Config {
     pub timeout_ms: u64 = 30_000,
     /// Most connections open at once.
     pub max_connections: u64 = 16,
+    /// How connections are protected. `.Plain` sends everything readable, so
+    /// keep it to one machine or a network you trust.
+    pub security: ferro.wire.Security = .Plain,
+    /// Name that the server's certificate has to carry; empty for `host`.
+    pub server_name: str = "",
 }
 
 /// The message type of every request and reply.
@@ -42,6 +47,7 @@ priv fn wire_error(problem: ferro.wire.Error) -> sql.Error {
         .Closed => .Connection,
         .Timeout => .Timeout,
         .Malformed => .Decode,
+        .Untrusted => .Connection,
     }
 }
 
@@ -59,7 +65,7 @@ priv fn server_error(code: i64) -> sql.Error {
 
 /// Sends a document and waits for the reply.
 priv fn exchange(mut connection: Connection, members: Vec<(str, Bson)>)
-    -> Bson needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    -> Bson needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { sql.Error } {
     let body = encode(members)?
     connection.last_request = connection.last_request.wrapping_add(1)
     let message = std.bytes.Bytes.with_capacity(body.len() + 21)
@@ -83,7 +89,7 @@ priv fn exchange(mut connection: Connection, members: Vec<(str, Bson)>)
 
 /// Reads one reply.
 priv fn read_reply(mut connection: Connection) -> Bson
-    needs { std.sys.Net, std.sys.Poll } fails { ferro.wire.Error } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { ferro.wire.Error } {
     let head = ferro.wire.Reader.new(connection.stream.read(21)?)
     let size = head.unsigned(4)?
     head.skip(4)?
@@ -116,7 +122,7 @@ priv fn run(
     mut connection: Connection,
     database: str,
     members: Vec<(str, Bson)>,
-) -> Bson needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+) -> Bson needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { sql.Error } {
     let request = members.clone()
     request.push(("$$db", .Text(database.clone())))
     let reply = exchange(mut connection, request)?
@@ -140,8 +146,20 @@ priv fn code_of(document: Bson) -> i64 {
 }
 
 /// Opens a connection and logs in.
-priv fn open_connection(config: Config) -> Connection
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+///
+/// Args:
+///     config: Where the server is and who logs in.
+///     client: Encrypts the connection when it is set.
+priv fn open_connection(config: Config, client: Option<tls.Client>)
+    -> Connection
+    needs {
+        std.sys.Clock,
+        std.sys.Dns,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        tls.Tls,
+    }
     fails { sql.Error } {
     let stream = ferro.wire.connect(
         config.host,
@@ -153,7 +171,7 @@ priv fn open_connection(config: Config) -> Connection
         last_request: 0,
         broken: false,
     }
-    let ready = try greet(mut connection, config)
+    let ready = try greet(mut connection, config, client)
     if ready is .Err(problem) {
         close_connection(move connection)
         fail problem
@@ -163,15 +181,25 @@ priv fn open_connection(config: Config) -> Connection
 
 /// Closes a connection.
 priv fn close_connection(move connection: Connection)
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Connection { stream, .. } = move connection
     stream.close()
 }
 
-/// Checks that the server takes writes, and logs in.
-priv fn greet(mut connection: Connection, config: Config)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+/// Encrypts the connection, checks that the server takes writes, and logs
+/// in.
+priv fn greet(
+    mut connection: Connection,
+    config: Config,
+    client: Option<tls.Client>,
+)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls }
     fails { sql.Error } {
+    if client is .Some(trusted) {
+        connection.stream.encrypt(trusted) catch {
+            problem => fail wire_error(problem),
+        }
+    }
     let hello = run(mut connection, "admin", [("hello", .Int(1))])?
     if hello.get("isWritablePrimary") is .Some(.Bool(false)) {
         fail sql.Error.Connection
@@ -182,7 +210,7 @@ priv fn greet(mut connection: Connection, config: Config)
 /// Logs in with SCRAM-SHA-256, which also proves that the server knows the
 /// password.
 priv fn log_in(mut connection: Connection, config: Config)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls }
     fails { sql.Error } {
     let random = std.sys.Random.bytes(24) catch {
         _ => fail sql.Error.Internal,

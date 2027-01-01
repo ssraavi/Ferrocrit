@@ -3,7 +3,14 @@ namespace tests.databases
 
 /// Drops what the checks create, so that each starts empty.
 priv fn reset() needs { ferro.orm.Backend } {
-    for table in ["posts", "authors", "stock", "things", "ferro_migrations"] {
+    for table in [
+        "posts",
+        "authors",
+        "stock",
+        "things",
+        "ferro_migrations",
+        "ferro_sessions",
+    ] {
         let _ = (try ferro.orm.Backend.execute(
             "DROP TABLE IF EXISTS $table",
             [],
@@ -28,7 +35,13 @@ priv fn report(name: str, result: Result<(), ferro.orm.Error>) -> bool
 ///
 /// Returns:
 ///     The number of checks that failed.
-priv fn run_checks() -> u8 needs { ferro.orm.Backend, std.sys.Stdio } {
+priv fn run_checks() -> u8
+    needs {
+        ferro.orm.Backend,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Stdio,
+    } {
     let failed: u8 = 0
     reset()
     if !report("relations", try check_relations()) { failed += 1 }
@@ -44,6 +57,9 @@ priv fn run_checks() -> u8 needs { ferro.orm.Backend, std.sys.Stdio } {
     if !report("schema", try check_schema()) { failed += 1 }
     reset()
     if !report("raw queries", try check_raw_queries()) { failed += 1 }
+    reset()
+    if !report("sessions", try plain(try_sessions())) { failed += 1 }
+    reset()
     failed
 }
 
@@ -91,18 +107,84 @@ priv fn check_postgres(url: str) -> u8
 /// Connects to MySQL with a `mysql://` URL.
 priv fn check_mysql(url: str) -> u8
     needs {
+        std.sys.Clock,
         std.sys.Dns,
+        std.sys.Fs,
         std.sys.Net,
         std.sys.Poll,
         std.sys.Random,
         std.sys.Stdio,
+        std.sys.TlsRoots,
+        tls.Tls,
     }
     fails { sql.Error } {
-    provide { ferro.mysql.Open(mysql_config(url)?) } {
+    let config = mysql_config(url)?
+    let failed = provide { ferro.mysql.Open(config) } {
         let failed = run_checks()
         if !report("mysql", try check_mysql_rows()) { failed += 1 }
         failed
     }
+    for case in distrusted(config.security) {
+        let other = config.clone()
+        other.security = case.security.clone()
+        other.server_name = case.server_name.clone()
+        let opened: Option<bool> = try {
+            provide { ferro.mysql.Open(other) } { true }
+        }
+        failed += report_refusal(case.name, opened is .Some(_))
+    }
+    failed
+}
+
+/// Reads how to protect a connection: `tls=PATH` names a PEM file with the
+/// certificates to trust.
+priv fn security_of(url: std.url.Url) -> ferro.wire.Security
+    needs { std.sys.Fs } fails { sql.Error } {
+    let query = url.query ?? return .Plain
+    if !query.starts_with("tls=") { return .Plain }
+    let pem = std.sys.Fs.read_text(query[4..].clone()) ?? fail sql.Error.Usage
+    .Roots(pem)
+}
+
+/// Settings with which an encrypted connection must not open.
+priv struct Distrust {
+    priv name: str,
+    priv security: ferro.wire.Security,
+    /// The name to expect in the certificate; empty for the host.
+    priv server_name: str,
+}
+
+/// Lists what to refuse when the server is reached with `good`.
+priv fn distrusted(good: ferro.wire.Security) -> Vec<Distrust> {
+    if good is .Plain { return [] }
+    [
+        Distrust {
+            name: "another name",
+            security: good.clone(),
+            server_name: "db.example",
+        },
+        Distrust {
+            name: "an unknown authority",
+            security: .System,
+            server_name: "",
+        },
+        Distrust {
+            name: "an empty list of authorities",
+            security: .Roots(""),
+            server_name: "",
+        },
+    ]
+}
+
+/// Reports whether a connection was refused.
+///
+/// Returns:
+///     The number of checks that failed.
+priv fn report_refusal(name: str, opened: bool) -> u8
+    needs { std.sys.Stdio } {
+    let word = if opened { "FAIL" } else { "pass" }
+    std.sys.Stdio.eprintln("$word  tls refuses $name")
+    if opened { 1 } else { 0 }
 }
 
 /// Returns the password in a URL, where special characters are escaped.
@@ -117,11 +199,15 @@ priv fn password_of(url: std.url.Url) -> str fails { sql.Error } {
 /// Connects to MongoDB with a `mongodb://` URL.
 priv fn check_mongo_server(text: str) -> u8
     needs {
+        std.sys.Clock,
         std.sys.Dns,
+        std.sys.Fs,
         std.sys.Net,
         std.sys.Poll,
         std.sys.Random,
         std.sys.Stdio,
+        std.sys.TlsRoots,
+        tls.Tls,
     }
     fails { sql.Error } {
     let url = std.url.parse(text) catch { _ => fail sql.Error.Usage }
@@ -131,8 +217,9 @@ priv fn check_mongo_server(text: str) -> u8
         user: url.username().to_owned(),
         password: password_of(url)?,
         database: url.path.replace("/", ""),
+        security: security_of(url)?,
     }
-    provide { ferro.mongo.Open(config) } {
+    let failed: u8 = provide { ferro.mongo.Open(config) } {
         for name in ["authors", "posts", "ferro_counters"] {
             let _ = (try ferro.mongo.Server.command([
                 ("drop", .Text(name.clone())),
@@ -140,13 +227,24 @@ priv fn check_mongo_server(text: str) -> u8
         }
         if report("mongodb", try check_mongo()) { 0 } else { 1 }
     }
+    for case in distrusted(config.security) {
+        let other = config.clone()
+        other.security = case.security.clone()
+        other.server_name = case.server_name.clone()
+        let opened: Option<bool> = try {
+            provide { ferro.mongo.Open(other) } { true }
+        }
+        failed += report_refusal(case.name, opened is .Some(_))
+    }
+    failed
 }
 
 /// Reads `mysql://user:password@host:port/database`.
 ///
-/// `?keys=yes` allows the server to send its public key.
+/// `?keys=yes` allows the server to send its public key, and `?tls=PATH`
+/// encrypts the connection.
 priv fn mysql_config(text: str) -> ferro.mysql.Config
-    fails { sql.Error } {
+    needs { std.sys.Fs } fails { sql.Error } {
     let url = std.url.parse(text) catch { _ => fail sql.Error.Usage }
     ferro.mysql.Config {
         host: url.host.clone(),
@@ -155,6 +253,7 @@ priv fn mysql_config(text: str) -> ferro.mysql.Config
         password: password_of(url)?,
         database: url.path.replace("/", ""),
         allow_key_retrieval: (url.query ?? "") == "keys=yes",
+        security: security_of(url)?,
     }
 }
 

@@ -331,6 +331,22 @@ priv fn check_raw_queries() needs { ferro.orm.Backend }
     ] { assert fetch_number(text)? == 7 }
 }
 
+/// Sends and fetches a text that fills many packets and TLS records.
+priv fn check_large_text() needs { ferro.orm.Backend }
+    fails { ferro.orm.Error } {
+    let text = std.text.repeat("0123456789abcdef", 200_000)
+    try {
+        let query = "SELECT CAST(? AS CHAR)"
+        let params: Vec<sql.Val> = [.Text(text.clone())]
+        let cells = ferro.orm.Backend.fetch(
+            .Read,
+            query,
+            params.view_of(),
+        )?
+        assert cells.next<str>()? == text
+    } catch { problem => fail ferro.orm.Error.Database(problem) }
+}
+
 /// Checks statements that only MySQL has.
 priv fn check_mysql_rows() needs { ferro.orm.Backend }
     fails { ferro.orm.Error } {
@@ -339,6 +355,7 @@ priv fn check_mysql_rows() needs { ferro.orm.Backend }
     assert (try fetch_number("/* why */ SELECT 7"))
         is .Err(.Database(.Usage))
     assert fetch_number("SELECT 7")? == 7
+    check_large_text()?
     seed_blog()?
     // Migrations may run statements whose rows nobody wants.
     let _ = ferro.orm.Backend.execute("ANALYZE TABLE posts", []) catch {

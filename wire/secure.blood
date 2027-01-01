@@ -1,0 +1,118 @@
+/// Encrypts connections with TLS 1.3.
+namespace ferro.wire
+
+/// How a driver protects its connections.
+pub enum Security {
+    /// Not at all: everyone on the way can read and change the traffic.
+    Plain,
+    /// TLS, trusting the certificate authorities of the operating system.
+    System,
+    /// TLS, trusting only these certificates, as PEM text.
+    Roots(str),
+}
+
+/// Prepares the encryption of connections to one server.
+///
+/// Args:
+///     security: How to protect the connections.
+///     name: Host name or IP address that the certificate has to name.
+///
+/// Returns:
+///     What [[Stream.encrypt]] needs, or `.None` for plain connections.
+///     Fails with `Untrusted` when the name or the certificates are unusable.
+pub fn open_client(security: Security, name: str) -> Option<tls.Client>
+    needs { std.sys.TlsRoots } fails { Error } {
+    let roots = match security {
+        .Plain => return .None,
+        .System => tls.TrustStore.system() ?? fail Error.Untrusted,
+        .Roots(pem) => tls.TrustStore.from_pem(pem) ?? fail Error.Untrusted,
+    }
+    // A store without certificates would refuse every server later.
+    if roots.len() == 0 { fail Error.Untrusted }
+    let server_name = tls.ServerName.parse(name) ?? fail Error.Untrusted
+    .Some(tls.Client.from_config(tls.ClientConfig { server_name, roots }))
+}
+
+/// Releases what [[open_client]] returned.
+pub fn close_client(move client: Option<tls.Client>) {
+    match move client {
+        .Some(open) => open.close(),
+        .None => {}
+    }
+}
+
+/// Encrypts an open connection and checks the certificate of the server.
+///
+/// Args:
+///     stream: The connection; close it when this fails.
+///     client: Trusted certificates and the expected name.
+///
+/// Returns:
+///     Nothing. Fails with `Untrusted` when the server cannot be verified.
+pub fn Stream.encrypt(mut stream: Stream, client: tls.Client)
+    needs {
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        tls.Tls,
+    }
+    fails { Error } {
+    // Bytes received before the handshake could come from anyone.
+    if stream.inbox.len() > stream.at { fail Error.Malformed }
+    let bytes = std.sys.Random.bytes(32) ?? fail Error.Closed
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = bytes[i] }
+    let ready = match stream.channel {
+        .Plain { fd } => (try std.sys.Net.set_nonblocking(fd, true)).is_ok(),
+        _ => false,
+    }
+    if !ready { fail Error.Closed }
+    let taken = std.mem.replace(mut stream.channel, .Gone)
+    let fd = match move taken {
+        .Plain { fd } => fd,
+        .Secure { secure } => {
+            secure.close()
+            fail Error.Closed
+        }
+        .Gone => fail Error.Closed,
+    }
+    // From here on, a failure closes the socket.
+    let started = try tls.io.Handshake.from_client_manual(
+        client,
+        move fd,
+        seed,
+        std.sys.Clock.wall(),
+    )
+    let handshake = (move started).ok() ?? fail Error.Untrusted
+    let limit = std.sys.Clock.now() + stream.patience
+    loop (current: tls.io.Handshake = move handshake) {
+        let drive = (move current).advance() catch {
+            tls.Error.Io { .. } | tls.Error.Truncated { .. } => {
+                fail Error.Closed
+            }
+            _ => fail Error.Untrusted,
+        }
+        match move drive {
+            .Open { stream: secure } => {
+                put_back(mut stream, .Secure { secure: move secure })
+                break
+            }
+            .Waiting { hs } => {
+                let now = std.sys.Clock.now()
+                let left = if now < limit { limit - now } else { 0 }
+                let ready = try wait_for(
+                    mut stream.poller,
+                    hs.borrow_fd(),
+                    hs.wants_write(),
+                    left,
+                )
+                if ready is .Err(problem) {
+                    hs.close()
+                    fail problem
+                }
+                continue(move hs)
+            }
+        }
+    }
+}
