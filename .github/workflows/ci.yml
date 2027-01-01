@@ -169,7 +169,8 @@ jobs:
             blood build --dev bench.todo.main -o build/todo
             blood build --dev bench.micro.main -o build/micro
 
-  # Records the pass for `plan`. Branch rules can require this job alone.
+  # Records the pass for `plan`. Branch rules should require the jobs above:
+  # GitHub counts this one as passed when one of them fails.
   verified:
     needs: [plan, tests, live, databases, models, examples, benchmarks]
     runs-on: ubuntu-24.04

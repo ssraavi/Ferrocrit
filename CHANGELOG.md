@@ -1,10 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
-The first release. [Status](docs/STATUS.md) lists what works and the limits.
+The first release, for Blood 0.0.30. It is experimental: read the
+[limits](docs/STATUS.md#limits) first. [Install it](docs/INSTALL.md).
 
-### For users of earlier commits
+- **`ferro.core`:** typed routes and extractors, problem documents,
+  middleware, WebSockets, event streams, jobs, static files, TLS and HTTP/2.
+- **Sessions** in signed cookies, or in the database, where the server can end
+  them: `start_session`.
+- **Large uploads** in parts with the tus protocol, straight to a file:
+  `receive_upload`.
+- **`ferro.validation` and `ferro.openapi`:** decoding with every error
+  listed, JSON Schema and OpenAPI 3.1 with Swagger UI and ReDoc.
+- **`ferro.orm`:** querysets, relations, reports, transactions and migrations
+  on SQLite, PostgreSQL, MySQL and MariaDB, and querysets on MongoDB.
+- **Encrypted connections** to MySQL, MariaDB and MongoDB: `Config.security`.
+- **`ferro.cache`, `ferro.config`, `ferro.cli`:** a cache, settings and a
+  command line.
+
+### If you used earlier commits
 
 - Ferrocrit needs Blood 0.0.30.
 - `serve_tls`, `serve_live` and `serve_http2` need `tls.Tls`. Provide
@@ -15,11 +30,4 @@ The first release. [Status](docs/STATUS.md) lists what works and the limits.
 - Checksums of migrations use SHA-256. A database that was migrated before
   reports its migrations as edited: recreate it, or update the checksums in
   `ferro_migrations`.
-
-### Added
-
-- Encrypted connections to MySQL and MongoDB, with `Config.security`.
-- Sessions in the database, which the server can end:
-  `ferro.core.start_session`.
-- Uploads larger than a request body, sent in parts with the tus protocol:
-  `ferro.core.receive_upload`.
+- `ferro.core` needs the capability `.Stdio`.
