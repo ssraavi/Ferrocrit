@@ -4,6 +4,11 @@ A web framework for [Blood](https://github.com/anomalyco/blood) with typed
 routes, Pydantic-style validation, OpenAPI 3.1, WebSockets, HTTP/2 and a
 Django-style ORM.
 
+<a href="https://buymeacoffee.com/ssraavi">
+  <img alt="Buy me a coffee" height="40"
+    src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png">
+</a>
+
 > **Experimental.** Most of it is new, and Blood itself is pre-alpha.
 > Do not use it in production. [What works and what doesn't](docs/STATUS.md)
 
