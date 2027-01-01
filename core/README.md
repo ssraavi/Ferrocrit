@@ -102,6 +102,36 @@ default.
 Cookies are `SameSite=Lax`, so other sites cannot send them with a `POST`.
 Never change data in a `GET` route.
 
+## Large uploads
+
+Files larger than a request body arrive in parts and go straight to disk, with
+the [tus](https://tus.io) protocol. Its clients continue where they stopped
+when a connection breaks.
+
+```blood
+let uploads = ferro.core.UploadConfig { folder: "data/uploads" }
+
+// In `routes`: adds four routes, in this order.
+ferro.core.add_upload_routes(mut api, uploads)
+
+// In `handle`, for each of the four, after checking who is asking:
+let step = ferro.core.receive_upload(req, uploads)?
+if step.finished is .Some(file) {
+    std.sys.Fs.rename(file.path, "data/videos/${file.id}")?
+}
+step.response
+```
+
+Set the client's chunk size to 2 MiB or less:
+
+```js
+new tus.Upload(file, { endpoint: "/uploads", chunkSize: 2 * 1024 * 1024 })
+```
+
+`max_size` is 1 GiB by default. Run `delete_old_uploads(uploads, max_age)` as a
+job to remove what clients abandoned. Never use the client's `filename` as a
+path.
+
 ## Errors
 
 Fail with `ApiError.not_found`, `bad_request`, `invalid`, `unprocessable`,

@@ -132,6 +132,13 @@ pub fn Route.body<T: ferro.validation.Validate>(move route: Route)
     route
 }
 
+/// Documents an answer without a body.
+pub fn Route.returns_empty(move route: Route, status: u16) -> Route {
+    route.operation.status = status
+    route.operation.response = .None
+    route
+}
+
 /// Documents a plain-text answer.
 pub fn Route.returns_text(move route: Route, status: u16) -> Route {
     route.operation.status = status

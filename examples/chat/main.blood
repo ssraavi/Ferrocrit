@@ -49,6 +49,11 @@ priv fn sessions() -> ferro.core.StoredSessionConfig {
     ferro.core.StoredSessionConfig { secure: false }
 }
 
+/// Where large uploads go.
+priv fn uploads() -> ferro.core.UploadConfig {
+    ferro.core.UploadConfig { folder: "build/uploads", max_size: 268_435_456 }
+}
+
 /// The application.
 pub layer Chat: ferro.core.App
     needs {
@@ -56,6 +61,7 @@ pub layer Chat: ferro.core.App
         ferro.core.Topics,
         ferro.orm.Backend,
         std.sys.Clock,
+        std.sys.Fs,
         std.sys.Random,
         std.sys.Stdio,
     } {
@@ -103,6 +109,7 @@ pub layer Chat: ferro.core.App
             .fallible()
             .blocking()
         api.add(move logout)
+        ferro.core.add_upload_routes(mut api, uploads())
     }
 
     fn handle(mut req: http.Request, route: u32) -> http.Response
@@ -120,7 +127,9 @@ pub layer Chat: ferro.core.App
                 ferro.core.accept_socket(req, room, [])?
             }
             UPLOAD => upload(req)?
-            _ => logout(req)?
+            LOGOUT => logout(req)?
+            // The remaining routes are those of large uploads.
+            _ => upload_part(req)?
         }
     }
 
@@ -187,6 +196,15 @@ priv fn history(req: http.Request) -> http.Response
     ferro.core.reply(200, ferro.core.paginate(messages, query)?)
 }
 
+/// Returns the name of who is logged in.
+priv fn author_of(req: http.Request) -> str
+    needs { ferro.orm.Backend, std.sys.Clock }
+    fails { ferro.core.ApiError } {
+    let refusal = ferro.core.ApiError.unauthorized("Session", "Log in first.")
+    let login = ferro.core.find_session(req, sessions())? ?? fail refusal
+    login.session().get("name") ?? fail refusal
+}
+
 /// Stores a message, tells the room and queues a job.
 priv fn post(req: http.Request) -> http.Response
     needs {
@@ -197,9 +215,7 @@ priv fn post(req: http.Request) -> http.Response
     }
     fails { ferro.core.ApiError } {
     let room = ferro.core.path<str>(req, 0)?
-    let refusal = ferro.core.ApiError.unauthorized("Session", "Log in first.")
-    let login = ferro.core.find_session(req, sessions())? ?? fail refusal
-    let author = login.session().get("name") ?? fail refusal
+    let author = author_of(req)?
     let body = ferro.core.json_body<NewMessage>(req)?
     let draft = Message { room: room.clone(), author, text: body.text }
     let stored = ferro.orm.objects<Message>().create(draft) catch {
@@ -223,6 +239,24 @@ priv fn upload(req: http.Request) -> http.Response
         })
     }
     ferro.core.reply(200, list)
+}
+
+/// Takes a part of a large upload, and only reports the complete file.
+priv fn upload_part(req: http.Request) -> http.Response
+    needs {
+        ferro.orm.Backend,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+        std.sys.Stdio,
+    }
+    fails { ferro.core.ApiError } {
+    let _ = author_of(req)?
+    let step = ferro.core.receive_upload(req, uploads())?
+    if step.finished is .Some(file) {
+        std.sys.Stdio.eprintln("Received ${file.size} bytes: ${file.path}")
+    }
+    step.response
 }
 
 /// Serves with the command line `PORT PUBLIC [http2] [CHAIN KEY]`.

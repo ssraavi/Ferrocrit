@@ -173,6 +173,48 @@ def check_logout(server):
     check("a copied cookie ends with the logout", status == 401)
 
 
+def check_large_upload(server, login):
+    """Sends a file in parts and continues after a lost connection.
+
+    Args:
+        server: The running server.
+        login: Headers with the cookie of a session.
+    """
+    data = os.urandom(20_000_000)
+    size = 1_500_000
+    headers = {"Cookie": login["Cookie"], "Tus-Resumable": "1.0.0"}
+    start = headers | {"Upload-Length": str(len(data))}
+    status, answer, _ = server.call("POST", "/uploads", headers=start)
+    path = answer["Location"] or ""
+    check("a large upload starts", status == 201 and path, status)
+    part = headers | {"Content-Type": "application/offset+octet-stream"}
+    # The connection breaks in the middle of the first part.
+    with socket.create_connection((HOST, server.port)) as broken:
+        lines = [f"PATCH {path} HTTP/1.1", f"Host: {HOST}"]
+        lines += [f"{name}: {value}" for name, value in part.items()]
+        lines += ["Upload-Offset: 0", f"Content-Length: {size}"]
+        head = "\r\n".join(lines) + "\r\n\r\n"
+        broken.sendall(head.encode() + data[: size // 2])
+    _, answer, _ = server.call("HEAD", path, headers=headers)
+    offset = int(answer["Upload-Offset"])
+    check("a broken part leaves no bytes", offset == 0, offset)
+    while offset < len(data):
+        status, answer, body = server.call(
+            "PATCH",
+            path,
+            data[offset : offset + size],
+            part | {"Upload-Offset": str(offset)},
+        )
+        if status != 204:
+            check("a part is accepted", False, body)
+            return
+        offset = int(answer["Upload-Offset"])
+    stored = pathlib.Path("build") / path.lstrip("/")
+    check("the parts make the file", stored.read_bytes() == data)
+    status, _, _ = server.call("DELETE", path, headers=headers)
+    check("an upload can be deleted", status == 204 and not stored.exists())
+
+
 def check_requests(server):
     """Checks forms, sessions, files, middleware and pages."""
     status, headers, body = server.call(
@@ -239,6 +281,7 @@ def check_requests(server):
     _, _, body = server.call("GET", "/openapi.json")
     schemes = json.loads(body)["components"]["securitySchemes"]
     check("security is documented", schemes["session"]["in"] == "cookie")
+    check_large_upload(server, login)
     client = {"X-Client": "greedy"}
     codes = [
         server.call("GET", "/health/live", headers=client)[0]

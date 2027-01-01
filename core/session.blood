@@ -93,16 +93,8 @@ priv fn read_payload(config: SessionConfig, payload: str, now: i64)
 
 /// Reads the values of a session from JSON.
 priv fn parse_session(text: str) -> Option<Session> {
-    let value = std.json.Value.parse_bytes(text) ?? return .None
-    let ctx = ferro.validation.Context.for_json("")
-    let read = try ferro.validation.parse_value<std.BTreeMap<str, str>>(
-        value,
-        mut ctx,
-    )
-    match move read {
-        .Ok(values) => .Some(Session { values }),
-        .Err(_) => .None,
-    }
+    let values = stored_json<std.BTreeMap<str, str>>(text) ?? return .None
+    .Some(Session { values })
 }
 
 /// Adds a session to a response.

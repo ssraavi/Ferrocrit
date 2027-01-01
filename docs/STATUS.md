@@ -7,7 +7,7 @@ It targets Blood 0.0.30.
 
 | Package | Status |
 |---|---|
-| `ferro.core` | Routing, extractors, forms, uploads, sessions, credentials, pagination, middleware, static files, WebSockets, server-sent events, jobs, health checks, lifespan hooks, TLS and HTTP/2 |
+| `ferro.core` | Routing, extractors, forms, uploads of any size, sessions, credentials, pagination, middleware, static files, WebSockets, server-sent events, jobs, health checks, lifespan hooks, TLS and HTTP/2 |
 | `ferro.validation` | Typed decoding, constraints, patterns, URLs, your own rules, output names, maps, tuples, dates, UUIDs, decimals, JSON Schema |
 | `ferro.openapi` | OpenAPI 3.1 with security schemes, several responses, examples and conflict checks; Swagger UI and ReDoc |
 | `ferro.orm` | Querysets, relations, reports, window functions, subqueries, cursors, signals, bulk writes, row locks, transactions and migrations |
@@ -28,8 +28,8 @@ It targets Blood 0.0.30.
 MySQL, MariaDB and MongoDB are checked with and without TLS, including that a
 wrong name and an unknown authority are refused.
 
-`tools/live.py` checks forms, middleware, WebSockets, event streams, TLS and
-HTTP/2 with real clients on Linux.
+`tools/live.py` checks forms, large uploads, middleware, WebSockets, event
+streams, TLS and HTTP/2 with real clients on Linux.
 
 ## Limits
 
@@ -51,7 +51,10 @@ HTTP/2 with real clients on Linux.
 - **TLS is version 1.3 only.** Clients that know only TLS 1.2 are refused.
 - **Rate limits, topics, jobs and the cache belong to one process.** Several
   processes do not share them, and a crash loses waiting jobs.
-- **Uploads are held in memory** and count toward the 2 MiB limit of a body.
+- **Plain HTML forms hold uploads in memory,** within the 2 MiB limit of a
+  body. Larger files need a client that sends
+  [parts](../core/README.md#large-uploads), because `pkg/http` gives a request
+  to the application only once its body is complete.
 - **MongoDB has no joins, reports or transactions** here.
 - **Migrations are written by hand.** `diff` prints SQL for missing tables and
   columns only; it does not notice changed or removed ones.

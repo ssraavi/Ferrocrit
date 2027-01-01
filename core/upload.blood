@@ -1,0 +1,361 @@
+/// Large uploads that arrive in parts and go straight to a file.
+///
+/// The protocol is tus 1.0 (https://tus.io), which has clients for browsers,
+/// phones and command lines. A client that loses its connection asks how much
+/// arrived and continues there.
+namespace ferro.core
+
+/// Settings of [[receive_upload]].
+pub struct UploadConfig {
+    /// Folder for the files; it is created when missing. Serve it only
+    /// through a route of your own.
+    pub folder: str,
+    /// Path of the routes that [[add_upload_routes]] adds.
+    pub path: str = "/uploads",
+    /// Largest file, in bytes.
+    pub max_size: u64 = 1_073_741_824,
+}
+
+/// A file that arrived completely.
+@derive(Eq, Show)
+pub struct ReceivedFile {
+    /// Random name of the upload, which only its client knows.
+    pub id: str,
+    /// Where the file is. Move it away to keep it.
+    pub path: str,
+    /// Its size in bytes.
+    pub size: u64,
+    /// What the client says about it, such as `filename` and `filetype`. Do
+    /// not trust it, and never use the name as a path.
+    pub metadata: Map<str, str>,
+}
+
+/// What [[receive_upload]] did.
+pub struct UploadStep {
+    /// The answer to the client.
+    pub response: http.Response,
+    /// The file, in the one request that completed it.
+    pub finished: Option<ReceivedFile>,
+}
+
+/// What is known about an upload from its start.
+@derive(ferro.validation.Validate)
+priv struct UploadInfo {
+    size: u64,
+    metadata: Map<str, str>,
+}
+
+priv const TUS_VERSION: str = "1.0.0"
+priv const PART_TYPE: str = "application/offset+octet-stream"
+priv const MAX_METADATA: u64 = 4096
+/// Random bytes in the name of an upload.
+priv const UPLOAD_ID_SIZE: u64 = 16
+priv const INFO_SUFFIX: str = ".json"
+
+/// Adds the four routes of uploads, in this order: start one, ask for its
+/// progress, send a part and cancel it.
+///
+/// Send the requests of all four to [[receive_upload]].
+///
+/// Args:
+///     api: The routes of the application.
+///     config: The settings.
+pub fn add_upload_routes(mut api: Api, config: UploadConfig) {
+    let start = api.route(.Post, config.path, "start_upload")
+        .returns_empty(201)
+        .fallible()
+        .blocking()
+    api.add(move start)
+    let one = "${config.path}/{id}"
+    let progress = api.route(.Head, one, "upload_progress")
+        .path<str>("id")
+        .returns_empty(200)
+        .fallible()
+        .blocking()
+    api.add(move progress)
+    let part = api.route(.Patch, one, "send_upload_part")
+        .path<str>("id")
+        .returns_empty(204)
+        .fallible()
+        .blocking()
+    api.add(move part)
+    let cancel = api.route(.Delete, one, "cancel_upload")
+        .path<str>("id")
+        .returns_empty(204)
+        .fallible()
+        .blocking()
+    api.add(move cancel)
+}
+
+/// Answers a request to one of the routes of [[add_upload_routes]].
+///
+/// Check first whether the client may upload. Each part is limited by
+/// [[MAX_BODY]], so clients have to use a chunk size of 2 MiB or less.
+///
+/// Args:
+///     req: The request.
+///     config: The settings.
+///
+/// Returns:
+///     The answer, and the file once it is complete.
+pub fn receive_upload(req: http.Request, config: UploadConfig) -> UploadStep
+    needs { std.sys.Fs, std.sys.Random } fails { ApiError } {
+    if (req.header("Tus-Resumable") ?? "") != TUS_VERSION {
+        return only(
+            http.Response.status(412)
+                .with_header("Tus-Version", TUS_VERSION),
+        )
+    }
+    match req.method() {
+        .Post => only(start_upload(req, config)?),
+        .Head => only(upload_progress(req, config)?),
+        .Patch => receive_part(req, config)?,
+        .Delete => only(cancel_upload(req, config)?),
+        _ => fail ApiError.new(405, "Uploads do not use this method."),
+    }
+}
+
+/// Deletes uploads that received nothing for a while, complete ones too.
+///
+/// Run it now and then, and move files you keep to another folder.
+///
+/// Args:
+///     config: The settings.
+///     max_age: Seconds since the last part.
+///
+/// Returns:
+///     How many uploads it deleted.
+pub fn delete_old_uploads(config: UploadConfig, max_age: u64) -> u64
+    needs { std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    let deleted = 0u64
+    let oldest = std.sys.Clock.wall().ns / 1_000_000_000 - max_age.to_i64()
+    try {
+        if !std.sys.Fs.exists(config.folder)? { return 0 }
+        for entry in std.sys.Fs.list(config.folder)? {
+            let id = entry.name.replace(INFO_SUFFIX, "")
+            if !is_upload_id(id) { continue }
+            let path = "${config.folder}/${entry.name}"
+            // Another worker may have deleted it since.
+            let stat = (try std.sys.Fs.stat(path)).ok() ?? continue
+            if stat.modified.ns / 1_000_000_000 > oldest { continue }
+            if entry.name == id {
+                delete_files(path)?
+                deleted += 1
+            } else if !std.sys.Fs.exists("${config.folder}/$id")? {
+                std.sys.Fs.remove(path)?
+            }
+        }
+    } catch { _ => fail ApiError.internal() }
+    deleted
+}
+
+/// Answers a request that completes no file.
+priv fn only(move response: http.Response) -> UploadStep {
+    UploadStep { response, finished: .None }
+}
+
+/// Starts a response with the headers that every answer has.
+priv fn tus_response(status: u16) -> http.Response {
+    http.Response.status(status)
+        .with_header("Tus-Resumable", TUS_VERSION)
+        .with_header("Cache-Control", "no-store")
+}
+
+/// Creates the files of an upload.
+priv fn start_upload(req: http.Request, config: UploadConfig)
+    -> http.Response needs { std.sys.Fs, std.sys.Random }
+    fails { ApiError } {
+    let size = number_in(req, "Upload-Length")?
+    if size > config.max_size {
+        fail ApiError.new(413, "The file is too large.")
+    }
+    if size == 0 { fail ApiError.bad_request("The file is empty.") }
+    let info = UploadInfo {
+        size,
+        metadata: read_metadata(req.header("Upload-Metadata") ?? "")?,
+    }
+    let random = std.sys.Random.bytes(UPLOAD_ID_SIZE)
+        ?? fail ApiError.internal()
+    let id = std.enc.hex_str(random.view_of())
+    let path = "${config.folder}/$id"
+    try {
+        std.sys.Fs.make_dir_all(config.folder)?
+        // The file comes last: an upload exists once it does.
+        let text = ferro.validation.to_json(info)
+        write_new("$path$INFO_SUFFIX", std.bytes.of_str(text))?
+        write_new(path, [])?
+    } catch { _ => fail ApiError.internal() }
+    tus_response(201).with_header("Location", "${config.path}/$id")
+}
+
+/// Writes a file that must not exist yet.
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    let written = try std.sys.Fs.write_all(file, bytes)
+    std.sys.Fs.close(move file)?
+    written?
+}
+
+/// Tells how much of an upload arrived.
+priv fn upload_progress(req: http.Request, config: UploadConfig)
+    -> http.Response needs { std.sys.Fs } fails { ApiError } {
+    let path = path_of(req, config)?
+    let info = info_of(path)?
+    let stat = std.sys.Fs.stat(path) catch { _ => fail no_upload() }
+    tus_response(200)
+        .with_header("Upload-Offset", "${stat.len}")
+        .with_header("Upload-Length", "${info.size}")
+}
+
+/// Appends a part to an upload.
+priv fn receive_part(req: http.Request, config: UploadConfig) -> UploadStep
+    needs { std.sys.Fs } fails { ApiError } {
+    if (req.header("Content-Type") ?? "") != PART_TYPE {
+        fail ApiError.new(415, "Send the part as `$PART_TYPE`.")
+    }
+    let offset = number_in(req, "Upload-Offset")?
+    let path = path_of(req, config)?
+    let info = info_of(path)?
+    let part = req.body_bytes()
+    // `offset` is at most the size once it matches the file.
+    if offset > info.size || part.len() > info.size - offset {
+        fail ApiError.new(413, "The part goes past the end of the file.")
+    }
+    let end = offset + part.len()
+    append_at(path, offset, part, end == info.size)?
+    let response = tus_response(204).with_header("Upload-Offset", "$end")
+    let finished: Option<ReceivedFile> = .None
+    // A part without bytes cannot complete the file a second time.
+    if end == info.size && part.len() > 0 {
+        finished = .Some(ReceivedFile {
+            id: path[config.folder.len() + 1..].clone(),
+            path,
+            size: info.size,
+            metadata: info.metadata,
+        })
+    }
+    UploadStep { response, finished }
+}
+
+/// Writes to the end of a file, which has to be at `offset`.
+///
+/// Args:
+///     path: The file.
+///     offset: Where the client believes the file ends.
+///     part: The bytes to add.
+///     last: Whether to wait until the disk has the whole file.
+priv fn append_at(path: str, offset: u64, part: [u8], last: bool)
+    needs { std.sys.Fs } fails { ApiError } {
+    let file = std.sys.Fs.open(path, .ReadWriteNoFollow) catch {
+        _ => fail no_upload(),
+    }
+    // Closing the file releases the lock.
+    let done = try append_locked(file, offset, part, last)
+    std.sys.Fs.close(move file) catch { _ => fail ApiError.internal() }
+    done?
+}
+
+/// Does the work of [[append_at]] on the open file.
+priv fn append_locked(
+    file: std.os.Fd,
+    offset: u64,
+    part: [u8],
+    last: bool,
+) needs { std.sys.Fs } fails { ApiError } {
+    // Two requests could otherwise both find the offset right.
+    std.sys.Fs.lock(file, .ExclusiveNonBlocking) catch {
+        _ => fail ApiError.new(423, "Another part is being written."),
+    }
+    try {
+        if std.sys.Fs.size(file)? == offset {
+            let written = try std.sys.Fs.write_at(file, offset, part)
+            if written is .Err(problem) {
+                // The client would count bytes of a part that was refused.
+                std.sys.Fs.truncate(file, offset)?
+                fail problem
+            }
+            if last { std.sys.Fs.sync(file, .Stable)? }
+            return
+        }
+    } catch { _ => fail ApiError.internal() }
+    fail ApiError.new(409, "The file ends at another offset.")
+}
+
+/// Deletes an upload at the request of its client.
+priv fn cancel_upload(req: http.Request, config: UploadConfig)
+    -> http.Response needs { std.sys.Fs } fails { ApiError } {
+    let path = path_of(req, config)?
+    delete_files(path) catch { _ => fail no_upload() }
+    tus_response(204)
+}
+
+/// Deletes the file of an upload and what is known about it.
+priv fn delete_files(path: str) needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    std.sys.Fs.remove(path)?
+    std.sys.Fs.remove("$path$INFO_SUFFIX")?
+}
+
+/// The answer to unknown, cancelled and expired uploads.
+priv fn no_upload() -> ApiError { ApiError.not_found("No such upload.") }
+
+/// Returns the file that the request's path names.
+priv fn path_of(req: http.Request, config: UploadConfig) -> str
+    fails { ApiError } {
+    let id = path<str>(req, 0)?
+    if !is_upload_id(id) { fail no_upload() }
+    "${config.folder}/$id"
+}
+
+/// Reports whether a name is one that [[start_upload]] makes, which also
+/// keeps clients from reaching other files.
+priv fn is_upload_id(name: str) -> bool {
+    if name.len() != UPLOAD_ID_SIZE * 2 { return false }
+    for byte in std.bytes.of_str(name) {
+        let is_hex = (byte >= '0' && byte <= '9')
+            || (byte >= 'a' && byte <= 'f')
+        if !is_hex { return false }
+    }
+    true
+}
+
+/// Reads what was stored at the start of an upload.
+priv fn info_of(path: str) -> UploadInfo needs { std.sys.Fs }
+    fails { ApiError } {
+    let text = std.sys.Fs.read_text("$path$INFO_SUFFIX") catch {
+        _ => fail no_upload(),
+    }
+    stored_json<UploadInfo>(text) ?? fail ApiError.internal()
+}
+
+/// Reads a header that holds a size.
+priv fn number_in(req: http.Request, name: str) -> u64 fails { ApiError } {
+    std.num.parse_u64(req.header(name) ?? "") catch {
+        _ => fail ApiError.bad_request("`$name` has to be a whole number."),
+    }
+}
+
+/// Reads `Upload-Metadata`: names with Base64 values, separated by commas.
+priv fn read_metadata(text: str) -> Map<str, str> fails { ApiError } {
+    if text.len() > MAX_METADATA {
+        fail ApiError.bad_request("`Upload-Metadata` is too long.")
+    }
+    let metadata: Map<str, str> = Map.new()
+    for pair in text.split(",") {
+        let words = pair.trim().split(" ")
+        if words[0].is_empty() { continue }
+        let value = if words.len() > 1 { words[1] } else { "" }
+        let bytes = std.enc.base64_decode_vec(value, .Standard) catch {
+            _ => fail bad_metadata(),
+        }
+        let decoded = std.bytes.to_str(bytes.view_of()) ?? fail bad_metadata()
+        metadata.insert(words[0].clone(), decoded)
+    }
+    metadata
+}
+
+/// The answer to metadata that cannot be read.
+priv fn bad_metadata() -> ApiError {
+    ApiError.bad_request("`Upload-Metadata` has to hold Base64 values.")
+}

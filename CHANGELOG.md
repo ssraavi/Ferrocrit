@@ -21,3 +21,5 @@ The first release. [Status](docs/STATUS.md) lists what works and the limits.
 - Encrypted connections to MySQL and MongoDB, with `Config.security`.
 - Sessions in the database, which the server can end:
   `ferro.core.start_session`.
+- Uploads larger than a request body, sent in parts with the tus protocol:
+  `ferro.core.receive_upload`.
