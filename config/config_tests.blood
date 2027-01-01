@@ -1,0 +1,26 @@
+namespace ferro.config
+
+/// Settings of an application, for the tests.
+@derive(config.Config)
+priv struct Example {
+    @config.Config(key: "database.url", env: "DATABASE_URL")
+    url: std.Redacted<str>,
+    @config.Config(key: "debug")
+    debug: bool = false,
+}
+
+test "missing files leave the defaults" {
+    provide { std.sys.Host } {
+        provide { std.sys.Fs.Empty } {
+            let settings = load<ServerSettings>(Sources {})?
+            assert settings.serve_config() is .Some(_)
+            assert settings.port == 8000
+            assert (try load<Example>(Sources {})) is .Err(_)
+        }
+    }
+}
+
+test "hosts are checked" {
+    let settings = ServerSettings { host: "example.com" }
+    assert settings.serve_config() is .None
+}

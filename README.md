@@ -53,6 +53,8 @@ blood run examples.hello_world.main
 curl 'http://127.0.0.1:8000/hello/world?shout=yes'
 ```
 
+To use it in your own project, see [Installation](docs/INSTALL.md).
+
 ## Packages
 
 | Package | Contents |

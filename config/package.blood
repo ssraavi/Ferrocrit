@@ -6,16 +6,8 @@ Package {
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
         Dep {
             name: "ferro.core"
-            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
-    caps: [
-        .Clock,
-        .Env,
-        .Fs,
-        .Net,
-        .Process,
-        .Random,
-        .Scheduler,
-    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }
